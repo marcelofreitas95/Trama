@@ -9,10 +9,11 @@ void main() {
   final scanner = packages.singleWhere(
     (package) => package['name'] == 'mobile_scanner',
   );
+  final scannerDirectory = Directory.fromUri(
+    packageConfig.absolute.uri.resolve(scanner['rootUri'] as String),
+  );
   final manifest = File.fromUri(
-    packageConfig.absolute.uri
-        .resolve(scanner['rootUri'] as String)
-        .resolve('darwin/mobile_scanner/Package.swift'),
+    scannerDirectory.uri.resolve('darwin/mobile_scanner/Package.swift'),
   );
 
   // mobile_scanner 7.5.0 requires FlutterFramework, which targets iOS 13.
