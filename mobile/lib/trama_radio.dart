@@ -1,0 +1,363 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data' show BytesBuilder;
+
+import 'package:flutter/services.dart';
+import 'package:flutter_reactive_ble/flutter_reactive_ble.dart';
+
+import 'trama_crypto.dart';
+
+final class RadioInfo {
+  RadioInfo(Uint8List data)
+    : node = data.sublist(0, 8),
+      model = data[8],
+      flags = data[9],
+      epoch = read32(data, 10),
+      inbox = data[14],
+      outbox = data[15];
+
+  final Uint8List node;
+  final int model;
+  final int flags;
+  final int epoch;
+  final int inbox;
+  final int outbox;
+  bool get radioReady => flags & 2 != 0;
+  bool get txEnabled => flags & 4 != 0;
+  bool get storageReady => flags & 8 != 0;
+  bool get provisionOpen => flags & 16 != 0;
+  bool get supportsWifi => flags & 32 != 0;
+}
+
+enum WifiLink { off, connecting, connected, disconnected }
+
+enum WifiAttempt { none, pending, success, failed, storageError }
+
+final class WifiInfo {
+  const WifiInfo(this.link, this.attempt, this.saved);
+
+  final WifiLink link;
+  final WifiAttempt attempt;
+  final bool saved;
+}
+
+final class WifiAccessPoint {
+  const WifiAccessPoint(this.ssid, this.secured);
+
+  final Uint8List ssid;
+  final bool secured;
+  String get name => utf8.decode(ssid, allowMalformed: true);
+}
+
+final class RadioException implements Exception {
+  const RadioException(this.message);
+  final String message;
+  @override
+  String toString() => message;
+}
+
+final class TramaRadio {
+  static final service = Uuid.parse('e21b1000-7eb3-4d65-9e13-750f73db447a');
+  static final _write = Uuid.parse('e21b1001-7eb3-4d65-9e13-750f73db447a');
+  static final _read = Uuid.parse('e21b1002-7eb3-4d65-9e13-750f73db447a');
+
+  final _ble = FlutterReactiveBle();
+  StreamSubscription<ConnectionStateUpdate>? _connection;
+  String? _device;
+  int _sequence = 0;
+  void Function()? disconnected;
+
+  Future<void> _permission() async {
+    if (!Platform.isAndroid) return;
+    final granted = await const MethodChannel(
+      'app.trama/android',
+    ).invokeMethod<bool>('bluetoothPermission');
+    if (granted != true) {
+      throw const RadioException(
+        'Permita o acesso ao Bluetooth nas configurações.',
+      );
+    }
+  }
+
+  Stream<DiscoveredDevice> scan() async* {
+    await _permission();
+    final status = await _ble.statusStream
+        .firstWhere((status) => status != BleStatus.unknown)
+        .timeout(const Duration(seconds: 5));
+    if (status != BleStatus.ready) {
+      throw const RadioException(
+        'Ative o Bluetooth e confira a permissão do Trama.',
+      );
+    }
+    yield* _ble.scanForDevices(
+      withServices: [service],
+      scanMode: ScanMode.lowLatency,
+    );
+  }
+
+  Future<RadioInfo> connect(String id) async {
+    await _permission();
+    await close();
+    final connected = Completer<void>();
+    _connection = _ble
+        .connectToDevice(
+          id: id,
+          connectionTimeout: const Duration(seconds: 20),
+          servicesWithCharacteristicsToDiscover: {
+            service: [_write, _read],
+          },
+        )
+        .listen(
+          (update) {
+            if (update.connectionState == DeviceConnectionState.connected) {
+              _device = id;
+              if (!connected.isCompleted) connected.complete();
+            } else if (update.connectionState ==
+                DeviceConnectionState.disconnected) {
+              _device = null;
+              if (!connected.isCompleted) {
+                connected.completeError(
+                  const RadioException(
+                    'Rádio indisponível. Abra a janela pelo botão GPIO5.',
+                  ),
+                );
+              } else {
+                disconnected?.call();
+              }
+            }
+          },
+          onError: (Object error) {
+            _device = null;
+            if (!connected.isCompleted) {
+              connected.completeError(error);
+            } else {
+              disconnected?.call();
+            }
+          },
+        );
+    try {
+      await connected.future.timeout(const Duration(seconds: 25));
+      final deadline = DateTime.now().add(const Duration(seconds: 65));
+      while (true) {
+        try {
+          return await info();
+        } catch (_) {
+          if (_device != id || DateTime.now().isAfter(deadline)) rethrow;
+          await Future<void>.delayed(const Duration(milliseconds: 650));
+        }
+      }
+    } catch (_) {
+      await close();
+      rethrow;
+    }
+  }
+
+  Future<void> close() async {
+    _device = null;
+    final previous = _connection;
+    _connection = null;
+    await previous?.cancel();
+  }
+
+  Future<Uint8List?> _command(int op, [List<int> args = const []]) async {
+    final id = _device;
+    if (id == null) {
+      throw const RadioException('Conecte o rádio por Bluetooth.');
+    }
+    final sequence = _sequence++ & 0xff;
+    QualifiedCharacteristic characteristic(Uuid uuid) =>
+        QualifiedCharacteristic(
+          serviceId: service,
+          characteristicId: uuid,
+          deviceId: id,
+        );
+    await _ble.writeCharacteristicWithResponse(
+      characteristic(_write),
+      value: [op, sequence, ...args],
+    );
+    final response = await _ble.readCharacteristic(characteristic(_read));
+    if (response.length < 2 || response[0] != sequence) {
+      throw const RadioException(
+        'A resposta do rádio ficou fora de sequência.',
+      );
+    }
+    return switch (response[1]) {
+      0 => bytes(response.skip(2)),
+      3 => null,
+      1 => throw const RadioException('Comando incompatível com o firmware.'),
+      2 => throw const RadioException(
+        'Configure a rede e confira o armazenamento do rádio.',
+      ),
+      4 => throw const RadioException(
+        'Fila do rádio cheia ou armazenamento indisponível.',
+      ),
+      5 => throw const RadioException(
+        'Segure o botão GPIO5 por um segundo e tente novamente.',
+      ),
+      6 => throw const RadioException('Aguarde a operação de Wi-Fi do rádio.'),
+      _ => throw const RadioException(
+        'O rádio retornou um código desconhecido.',
+      ),
+    };
+  }
+
+  Future<RadioInfo> info() async {
+    final result = await _command(7);
+    if (result?.length != 16) {
+      throw const RadioException(
+        'O firmware retornou um diagnóstico inválido.',
+      );
+    }
+    return RadioInfo(result!);
+  }
+
+  Future<void> configure(Network network) => _upload(2, network.credentials);
+
+  Future<WifiInfo> wifiInfo() async {
+    final data = await _command(8);
+    if (data == null ||
+        data.length != 3 ||
+        data[0] >= WifiLink.values.length ||
+        data[1] >= WifiAttempt.values.length ||
+        data[2] > 1) {
+      throw const RadioException('O rádio retornou um estado Wi-Fi inválido.');
+    }
+    return WifiInfo(
+      WifiLink.values[data[0]],
+      WifiAttempt.values[data[1]],
+      data[2] == 1,
+    );
+  }
+
+  Future<List<WifiAccessPoint>> scanWifi() async {
+    await _command(9);
+    final wait = Stopwatch()..start();
+    while (wait.elapsed < const Duration(seconds: 15)) {
+      final status = await _command(10);
+      if (status == null ||
+          status.length != 2 ||
+          status[0] > 3 ||
+          status[1] > 20) {
+        throw const RadioException(
+          'O rádio retornou uma busca Wi-Fi inválida.',
+        );
+      }
+      if (status[0] == 2) {
+        return [for (var i = 0; i < status[1]; i++) await _wifiNetwork(i)];
+      }
+      if (status[0] != 1) break;
+      await Future<void>.delayed(const Duration(milliseconds: 450));
+    }
+    throw const RadioException(
+      'Busca Wi-Fi indisponível. Digite o nome da rede ou tente novamente.',
+    );
+  }
+
+  Future<WifiAccessPoint> _wifiNetwork(int index) async {
+    final ssid = BytesBuilder(copy: false);
+    var length = 0;
+    var secured = false;
+    do {
+      final offset = ssid.length;
+      final block = await _command(11, [index, offset]);
+      if (block == null ||
+          block.length < 3 ||
+          block[0] < 1 ||
+          block[0] > 32 ||
+          block[1] > 1) {
+        throw const RadioException('O rádio retornou uma rede Wi-Fi inválida.');
+      }
+      if (offset == 0) {
+        length = block[0];
+        secured = block[1] == 1;
+      }
+      if (block[0] != length ||
+          (block[1] == 1) != secured ||
+          block.length - 2 != (length - offset).clamp(1, 16)) {
+        throw const RadioException(
+          'O rádio retornou um nome de rede incompleto.',
+        );
+      }
+      ssid.add(Uint8List.sublistView(block, 2));
+    } while (ssid.length < length);
+    return WifiAccessPoint(ssid.takeBytes(), secured);
+  }
+
+  Future<WifiInfo> configureWifi(List<int> ssid, String password) async {
+    if (ssid.isEmpty || ssid.length > 32 || ssid.contains(0)) {
+      throw const RadioException('Informe um nome de rede de até 32 bytes.');
+    }
+    final secret = utf8.encode(password);
+    Uint8List? payload;
+    try {
+      if (secret.isNotEmpty &&
+          (secret.length < 8 ||
+              secret.length > 64 ||
+              secret.contains(0) ||
+              (secret.length == 64 &&
+                  !RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(password)))) {
+        throw const RadioException(
+          'Use uma senha de 8 a 63 bytes ou uma chave de 64 dígitos hexadecimais.',
+        );
+      }
+      payload = bytes([ssid.length, secret.length, ...ssid, ...secret]);
+      await _upload(3, payload);
+    } finally {
+      secret.fillRange(0, secret.length, 0);
+      if (payload != null) payload.fillRange(0, payload.length, 0);
+    }
+    final wait = Stopwatch()..start();
+    while (wait.elapsed < const Duration(seconds: 34)) {
+      final result = await wifiInfo();
+      if (result.attempt != WifiAttempt.pending) return result;
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+    }
+    throw const RadioException(
+      'O rádio demorou a responder. Reconecte para consultar o estado do Wi-Fi.',
+    );
+  }
+
+  Future<void> enqueue(Uint8List packet) => _upload(1, packet);
+
+  Future<void> _upload(int type, Uint8List value) async {
+    await _command(1, [type, ...u16(value.length)]);
+    for (var offset = 0; offset < value.length;) {
+      final end = (offset + 16).clamp(0, value.length);
+      await _command(2, [
+        ...u16(offset),
+        ...Uint8List.sublistView(value, offset, end),
+      ]);
+      offset = end;
+    }
+    await _command(3);
+  }
+
+  Future<({Uint8List id, Uint8List data})?> next() async {
+    final head = await _command(4);
+    if (head == null) return null;
+    if (head.length != 18) {
+      throw const RadioException('Cabeçalho de recebimento inválido.');
+    }
+    final size = read16(head);
+    final id = head.sublist(2);
+    if (size < minEnvelope || size > maxEnvelope) {
+      throw const RadioException('Tamanho de recebimento fora do limite.');
+    }
+    final data = Uint8List(size);
+    for (var offset = 0; offset < size;) {
+      final block = await _command(5, [...u16(offset), ...id]);
+      if (block == null || block.isEmpty || offset + block.length > size) {
+        throw const RadioException('Bloco de recebimento inválido.');
+      }
+      data.setAll(offset, block);
+      offset += block.length;
+    }
+    if (!same(id, data.sublist(26, 42))) {
+      throw const RadioException('Identificador de recebimento inconsistente.');
+    }
+    return (id: id, data: data);
+  }
+
+  Future<void> acknowledge(Uint8List id) async => _command(6, id);
+}

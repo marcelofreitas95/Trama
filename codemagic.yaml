@@ -1,0 +1,70 @@
+# yaml-language-server: $schema=https://codemagic.io/codemagic-schema.json
+definitions:
+  scripts:
+    - &validate_flutter
+      name: Dependências, análise e testes Flutter
+      script: |
+        set -euo pipefail
+        flutter config --enable-swift-package-manager
+        flutter pub get --enforce-lockfile
+        flutter analyze --fatal-infos
+        if ! brew list --versions libsodium >/dev/null; then
+          brew install libsodium
+        fi
+        TRAMA_LIBSODIUM="$(brew --prefix libsodium)/lib/libsodium.dylib" flutter test
+
+workflows:
+  validate:
+    name: Trama para o simulador iOS
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    working_directory: mobile
+    environment:
+      flutter: 3.41.6
+      xcode: 26.6
+    scripts:
+      - *validate_flutter
+      - name: Compilar e empacotar o app do simulador
+        script: |
+          set -euo pipefail
+          flutter build ios --simulator --debug --no-pub
+          ditto -c -k --sequesterRsrc --keepParent \
+            build/ios/iphonesimulator/Runner.app \
+            build/ios/Trama-iOS-simulador.zip
+    artifacts:
+      - mobile/build/ios/Trama-iOS-simulador.zip
+
+  ios-development:
+    name: IPA de desenvolvimento para o iPhone registrado
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    working_directory: mobile
+    environment:
+      flutter: 3.41.6
+      xcode: 26.6
+      ios_signing:
+        distribution_type: development
+        bundle_identifier: app.trama.trama
+    scripts:
+      - *validate_flutter
+      - name: Aplicar o perfil de assinatura
+        script: xcode-project use-profiles
+      - name: Exportar a IPA assinada
+        script: |
+          set -euo pipefail
+          flutter build ipa --release --no-pub \
+            --export-options-plist=/Users/builder/export_options.plist
+          shopt -s nullglob
+          ipas=(build/ios/ipa/*.ipa)
+          test "${#ipas[@]}" -eq 1
+          verification_dir=$(mktemp -d)
+          ditto -x -k "${ipas[0]}" "$verification_dir"
+          apps=("$verification_dir"/Payload/*.app)
+          test "${#apps[@]}" -eq 1
+          codesign --verify --deep --strict "${apps[0]}"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${apps[0]}/Info.plist")" = app.trama.trama
+          security cms -D -i "${apps[0]}/embedded.mobileprovision" > "$verification_dir/profile.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:get-task-allow' "$verification_dir/profile.plist")" = true
+          /usr/libexec/PlistBuddy -c 'Print :ProvisionedDevices:0' "$verification_dir/profile.plist" >/dev/null
+    artifacts:
+      - mobile/build/ios/ipa/*.ipa

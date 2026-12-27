@@ -1,0 +1,733 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+import 'package:sodium_libs/sodium_libs.dart';
+import 'package:sqflite/sqflite.dart';
+
+import 'trama_crypto.dart';
+import 'trama_radio.dart';
+import 'trama_store.dart';
+import 'trama_voice.dart';
+
+const allRoom = 'todos';
+const maxTextBytes = 512;
+const maxOutbox = 192;
+const maxPending = 64;
+const retainedControls = 24;
+
+typedef Room = ({String id, String name, List<String> members});
+typedef ChatMessage = ({
+  String id,
+  String origin,
+  PayloadKind kind,
+  Uint8List body,
+  DateTime time,
+  int waiting,
+  int onRadio,
+  int delivered,
+});
+
+final class TramaController extends ChangeNotifier {
+  TramaController(this.store) {
+    radio.disconnected = () {
+      info = null;
+      wifiInfo = null;
+      notifyListeners();
+    };
+    _timer = Timer.periodic(const Duration(seconds: 4), (_) {
+      if (info != null && error == null && !busy) unawaited(synchronize());
+    });
+  }
+
+  final TramaStore store;
+  final radio = TramaRadio();
+  late final Timer _timer;
+  TramaCrypto get crypto => store.crypto;
+  Member? get self => store.self;
+  Network? get network => store.network;
+  bool get administrator =>
+      self != null && network != null && self!.matches(network!.roster.admin);
+  List<Member> get peers =>
+      network?.roster.members.where((m) => m.id != self?.id).toList() ?? [];
+  RadioInfo? info;
+  WifiInfo? wifiInfo;
+  bool busy = false;
+  bool synced = false;
+  String? error;
+  String? get savedDevice => store.profile['device'] as String?;
+
+  Future<T?> _run<T>(Future<T> Function() action) async {
+    if (busy) return null;
+    busy = true;
+    error = null;
+    notifyListeners();
+    try {
+      return await action();
+    } on FormatException catch (exception) {
+      error = exception.message;
+    } on RadioException catch (exception) {
+      error = exception.message;
+    } on SodiumException {
+      error = 'O código ou a assinatura não pôde ser validado.';
+    } catch (_) {
+      error = 'A operação falhou. Confira a conexão e tente novamente.';
+    } finally {
+      busy = false;
+      notifyListeners();
+    }
+    return null;
+  }
+
+  Future<void> connect(String device) async => _run(() async {
+    synced = false;
+    info = null;
+    wifiInfo = null;
+    final found = await radio.connect(device);
+    final bound = store.profile['node'] as String?;
+    if (bound != null && !same(decode64(bound), found.node)) {
+      await radio.close();
+      throw const RadioException('Este celular está vinculado a outro rádio.');
+    }
+    await store.save({'device': device, 'node': encode64(found.node)});
+    info = found;
+    if (network != null) {
+      await _sync();
+    } else {
+      await _refreshWifi(found);
+    }
+  });
+
+  Future<void> disconnect() async => _run(() async {
+    await radio.close();
+    info = null;
+    wifiInfo = null;
+    synced = false;
+  });
+
+  Future<List<WifiAccessPoint>?> scanWifi() => _run(radio.scanWifi);
+
+  Future<void> _refreshWifi(RadioInfo current) async {
+    if (!current.supportsWifi) return;
+    try {
+      final status = await radio.wifiInfo();
+      if (identical(info, current)) wifiInfo = status;
+    } catch (_) {
+      // Keep the last confirmed Wi-Fi status if the optional read fails.
+    }
+  }
+
+  Future<WifiInfo?> configureWifi(List<int> ssid, String password) =>
+      _run(() async {
+        final result = await radio.configureWifi(ssid, password);
+        if (info != null) wifiInfo = result;
+        return result;
+      });
+
+  Future<void> name(String name) async => _run(() async {
+    final current = info;
+    if (current == null) {
+      throw const RadioException('Conecte o rádio primeiro.');
+    }
+    if (network != null) return;
+    final me = store.identity.member(current.node, name.trim());
+    me.encode();
+    if (self?.name != me.name) {
+      await store.save({'name': me.name, 'challenge': null});
+    }
+  });
+
+  Future<void> createNetwork() async => _run(() async {
+    if (network != null) return;
+    final me = self;
+    if (me == null) throw const FormatException('Defina seu nome primeiro.');
+    if (info?.epoch != 0) {
+      throw const RadioException(
+        'Conecte um rádio ainda sem credencial de rede.',
+      );
+    }
+    final created = crypto.createNetwork(me, store.identity);
+    await store.save(store.networkSettings(created));
+    await _sync();
+  });
+
+  Future<String?> requestCode() => _run(() async {
+    final me = self;
+    if (me == null || network != null) {
+      throw const FormatException('Conecte o rádio e defina seu nome.');
+    }
+    final challenge = crypto.random(16);
+    final code = crypto.makeRequest(
+      me,
+      store.identity,
+      challenge,
+      DateTime.now(),
+    );
+    await store.save({'challenge': encode64(challenge)});
+    return code;
+  });
+
+  Future<String?> invite(String code) => _run(() async {
+    final net = network;
+    if (!administrator || net == null) {
+      throw const FormatException(
+        'A criação de convites é feita pelo administrador.',
+      );
+    }
+    final request = crypto.readRequest(code, DateTime.now());
+    final registered = net.roster.members.any(request.member.matches);
+    if (request.member.matches(self!)) {
+      throw const FormatException('Use o pedido de outro participante.');
+    }
+    final roster = registered
+        ? net.roster
+        : crypto.signRoster(
+            net.id,
+            store.identity.signing.secretKey,
+            net.roster.version + 1,
+            [...net.roster.members, request.member],
+          );
+    final updated = Network(net.id, net.epoch, net.linkKey, roster);
+    final invite = crypto.makeInvite(updated, request, store.identity);
+    await store.save(store.networkSettings(updated));
+    return invite;
+  });
+
+  Future<void> acceptInvite(String code, String adminCode) async => _run(
+    () async {
+      final me = self;
+      final challenge = store.profile['challenge'] as String?;
+      if (me == null || network != null || challenge == null) {
+        throw const FormatException('Gere seu pedido de entrada primeiro.');
+      }
+      final updated = crypto.openInvite(
+        code,
+        me,
+        store.identity,
+        decode64(challenge),
+        adminCode,
+        DateTime.now(),
+      );
+      await store.save({...store.networkSettings(updated), 'challenge': null});
+      if (info != null) await _sync();
+    },
+  );
+
+  Future<void> revoke(Member member) async => _run(() async {
+    final net = network!;
+    if (!administrator || member.matches(self!)) {
+      throw const FormatException(
+        'Somente o administrador pode remover outros membros.',
+      );
+    }
+    if (net.epoch == 0xffffffff) {
+      throw const FormatException('Limite de rotações alcançado.');
+    }
+    final roster = crypto.signRoster(
+      net.id,
+      store.identity.signing.secretKey,
+      net.roster.version + 1,
+      net.roster.members.where((m) => !m.matches(member)).toList(),
+    );
+    final updated = Network(net.id, net.epoch + 1, crypto.random(32), roster);
+    await store.save(store.networkSettings(updated));
+    synced = false;
+  });
+
+  String rekeyCode(Member member) {
+    final net = network!;
+    if (!administrator || !net.roster.members.any(member.matches)) {
+      throw const FormatException('Participante fora da rede.');
+    }
+    return crypto.makeRekey(net, member, store.identity, DateTime.now());
+  }
+
+  Future<void> acceptRekey(String code) async => _run(() async {
+    final updated = crypto.openRekey(
+      code,
+      self!,
+      store.identity,
+      network!,
+      DateTime.now(),
+    );
+    await store.save(store.networkSettings(updated));
+    synced = false;
+    if (info != null) await _sync();
+  });
+
+  Future<List<Room>> rooms() async {
+    final rows = await store.db.query('rooms', orderBy: 'rowid DESC');
+    return [
+      for (final row in rows)
+        _room(
+          row['id'] as String,
+          store.unseal('room:${row['id']}', row['data'] as Uint8List),
+        ),
+      if (peers.isNotEmpty)
+        (
+          id: allRoom,
+          name: 'Toda a rede',
+          members: peers.map((m) => m.id).toList(),
+        ),
+      for (final peer in peers)
+        (id: peer.id, name: peer.name, members: [peer.id]),
+    ];
+  }
+
+  Room _room(String id, Map<String, dynamic> payload) => (
+    id: id,
+    name: payload['name'] as String,
+    members: (payload['members'] as List).cast<String>(),
+  );
+
+  Map<String, dynamic> _groupData(Room room) => {
+    'name': room.name,
+    'members': room.members,
+  };
+
+  String _groupId(Map<String, dynamic> data) =>
+      'g${hex(crypto.sodium.crypto.genericHash(message: bytes(utf8.encode(jsonEncode(data))), outLen: 16))}';
+
+  Future<Room?> createGroup(
+    String name,
+    List<Member> members,
+  ) => _run(() async {
+    final title = name.trim();
+    if (utf8.encode(title).length > 48 || title.isEmpty || members.length < 2) {
+      throw const FormatException(
+        'Use um nome de até 48 bytes e selecione pelo menos dois participantes.',
+      );
+    }
+    final ids = [self!.id, ...members.map((m) => m.id)]..sort();
+    final data = {'name': title, 'members': ids};
+    final room = _room(_groupId(data), data);
+    await _saveRoom(store.db, room);
+    return room;
+  });
+
+  Future<void> _saveRoom(DatabaseExecutor db, Room room) async {
+    await db.insert('rooms', {
+      'id': room.id,
+      'data': store.seal('room:${room.id}', _groupData(room)),
+    }, conflictAlgorithm: ConflictAlgorithm.ignore);
+  }
+
+  Future<List<ChatMessage>> history(String room) async {
+    final rows = await store.db.rawQuery(
+      'SELECT m.*, '
+      '(SELECT count(*) FROM outbox WHERE ref=m.id AND uploaded=0) AS waiting, '
+      '(SELECT count(*) FROM outbox WHERE ref=m.id AND uploaded=1) AS onradio, '
+      '(SELECT count(*) FROM receipts WHERE ref=m.id) AS delivered '
+      'FROM messages m WHERE room=? ORDER BY created DESC, m.rowid DESC LIMIT 150',
+      [room],
+    );
+    return rows.map((row) {
+      final id = row['id'] as String;
+      final payload = store.unseal(
+        'message:$id:$room',
+        row['data'] as Uint8List,
+      );
+      return (
+        id: id,
+        origin: payload['origin'] as String,
+        kind: PayloadKind.values[payload['kind'] as int],
+        body: decode64(payload['body'] as String),
+        time: DateTime.fromMillisecondsSinceEpoch(row['created'] as int),
+        waiting: row['waiting'] as int,
+        onRadio: row['onradio'] as int,
+        delivered: row['delivered'] as int,
+      );
+    }).toList();
+  }
+
+  Future<bool?> send(Room room, PayloadKind kind, Uint8List content) => _run(
+    () async {
+      final net = network!;
+      final me = self!;
+      if (content.isEmpty ||
+          (kind == PayloadKind.text && content.length > maxTextBytes)) {
+        throw const FormatException(
+          'Use de 1 a 512 bytes por mensagem de texto.',
+        );
+      }
+      if (kind == PayloadKind.audio && !Voice.valid(content)) {
+        throw const FormatException('Formato de áudio incompatível.');
+      }
+      final recipients = peers
+          .where((m) => room.id == allRoom || room.members.contains(m.id))
+          .toList();
+      if (recipients.isEmpty) {
+        throw const FormatException('A conversa não tem destinatários ativos.');
+      }
+      final messageId = hex(crypto.random(16));
+      final wire = bytes(
+        utf8.encode(
+          jsonEncode({
+            'data': encode64(content),
+            if (room.id == allRoom) 'all': true,
+            if (room.id.startsWith('g')) 'group': _groupData(room),
+          }),
+        ),
+      );
+      await store.db.transaction((txn) async {
+        final queued = Sqflite.firstIntValue(
+          await txn.rawQuery('SELECT count(*) FROM outbox'),
+        )!;
+        if (queued + recipients.length > maxOutbox - maxPending) {
+          throw const FormatException(
+            'A fila do Trama está cheia. Sincronize o rádio.',
+          );
+        }
+        await _saveMessage(txn, messageId, room.id, me.id, kind, content);
+        for (final recipient in recipients) {
+          await _queue(txn, net, recipient, kind, wire, ref: messageId);
+        }
+      });
+      return true;
+    },
+  );
+
+  Future<void> _saveMessage(
+    DatabaseExecutor db,
+    String id,
+    String room,
+    String origin,
+    PayloadKind kind,
+    Uint8List body,
+  ) async {
+    await db.insert('messages', {
+      'id': id,
+      'room': room,
+      'created': DateTime.now().millisecondsSinceEpoch,
+      'data': store.seal('message:$id:$room', {
+        'origin': origin,
+        'kind': kind.index,
+        'body': encode64(body),
+      }),
+    }, conflictAlgorithm: ConflictAlgorithm.ignore);
+  }
+
+  Future<void> _queue(
+    DatabaseExecutor db,
+    Network net,
+    Member recipient,
+    PayloadKind kind,
+    Uint8List content, {
+    String? ref,
+    Uint8List? envelopeId,
+  }) async {
+    final id = envelopeId ?? crypto.random(16);
+    final cipher = crypto.encrypt(
+      net,
+      store.identity,
+      Envelope(kind, self!.node, recipient.node, id, content),
+      recipient,
+    );
+    await db.insert('outbox', {
+      'id': hex(id),
+      'dest': recipient.id,
+      'ref': ref,
+      'uploaded': 0,
+      'packet': bytes([...recipient.node, ...id, ...cipher]),
+    }, conflictAlgorithm: ConflictAlgorithm.ignore);
+  }
+
+  Future<void> synchronize() async => _run(_sync);
+
+  Future<void> _sync() async {
+    if (info == null) {
+      throw const RadioException('Conecte o rádio para sincronizar.');
+    }
+    final status = await radio.info();
+    info = status;
+    await _refreshWifi(status);
+    final net = network;
+    if (net == null) return;
+    if (!status.storageReady) {
+      throw const RadioException('Inicialize o LittleFS do rádio.');
+    }
+    if (!synced || status.epoch != net.epoch) {
+      synced = false;
+      if (net.epoch != status.epoch && !status.provisionOpen) {
+        throw const RadioException(
+          'Abra a janela pelo botão GPIO5 e toque em sincronizar.',
+        );
+      }
+      await radio.configure(net);
+      if (store.profile['radioEpoch'] != net.epoch) {
+        await store.db.transaction((txn) async {
+          final ids = peers.map((m) => m.id).toList();
+          await txn.delete(
+            'outbox',
+            where: ids.isEmpty
+                ? null
+                : 'dest NOT IN (${List.filled(ids.length, '?').join(',')})',
+            whereArgs: ids.isEmpty ? null : ids,
+          );
+          await txn.update('outbox', {'uploaded': 0});
+        });
+        await store.save({'radioEpoch': net.epoch});
+      }
+      synced = true;
+    }
+    for (var index = 0; index < 4; index++) {
+      final next = await radio.next();
+      if (next == null) break;
+      final id = hex(next.id);
+      final saved = await store.db.transaction((txn) async {
+        final existing = await txn.query(
+          'pending',
+          columns: ['id'],
+          where: 'id=?',
+          whereArgs: [id],
+        );
+        if (existing.isNotEmpty) return true;
+        final count = Sqflite.firstIntValue(
+          await txn.rawQuery('SELECT count(*) FROM pending'),
+        )!;
+        if (count >= maxPending) return false;
+        await txn.insert('pending', {
+          'id': id,
+          'data': next.data,
+          'created': DateTime.now().millisecondsSinceEpoch,
+        });
+        return true;
+      });
+      if (!saved) break;
+      await radio.acknowledge(next.id);
+    }
+    await _processPending();
+    await _queueRoster();
+    var slots = 24 - status.outbox;
+    final uploads = await store.db.query(
+      'outbox',
+      where: 'uploaded=0',
+      orderBy: 'ref IS NOT NULL, rowid',
+      limit: slots.clamp(0, 4),
+    );
+    for (final row in uploads) {
+      if (slots-- <= 0) break;
+      await radio.enqueue(row['packet'] as Uint8List);
+      await store.db.update(
+        'outbox',
+        {'uploaded': 1},
+        where: 'id=?',
+        whereArgs: [row['id']],
+      );
+    }
+    // Keep a small record of recent controls for replay after a key change.
+    await store.db.rawDelete(
+      'DELETE FROM outbox WHERE rowid IN (SELECT rowid FROM outbox '
+      'WHERE ref IS NULL AND uploaded=1 ORDER BY rowid DESC LIMIT -1 OFFSET ?)',
+      [retainedControls],
+    );
+    info = await radio.info();
+  }
+
+  Future<void> _queueRoster() async {
+    final net = network!;
+    if (!administrator || store.profile['announced'] == net.roster.version) {
+      return;
+    }
+    final queued = await store.db.transaction((txn) async {
+      final old = await txn.query(
+        'outbox',
+        columns: ['id', 'packet'],
+        where: 'ref IS NULL',
+      );
+      for (final row in old) {
+        if ((row['packet'] as Uint8List)[25] == PayloadKind.roster.index + 1) {
+          await txn.delete('outbox', where: 'id=?', whereArgs: [row['id']]);
+        }
+      }
+      final recipients = peers;
+      final count = Sqflite.firstIntValue(
+        await txn.rawQuery('SELECT count(*) FROM outbox'),
+      )!;
+      if (count + recipients.length > maxOutbox) return false;
+      for (final recipient in recipients) {
+        final id = crypto.sodium.crypto.genericHash(
+          message: bytes([
+            ...utf8.encode('trama-roster-v1'),
+            ...net.id,
+            ...recipient.node,
+            ...u32(net.roster.version),
+          ]),
+          outLen: 16,
+        );
+        await _queue(
+          txn,
+          net,
+          recipient,
+          PayloadKind.roster,
+          net.roster.encoded,
+          envelopeId: id,
+        );
+      }
+      return true;
+    });
+    if (queued) await store.save({'announced': net.roster.version});
+  }
+
+  Future<void> _processPending() async {
+    final cutoff = DateTime.now()
+        .subtract(const Duration(days: 7))
+        .millisecondsSinceEpoch;
+    await store.db.delete('pending', where: 'created<?', whereArgs: [cutoff]);
+    final rows = (await store.db.query('pending')).toList();
+    rows.sort((a, b) => _priority(a).compareTo(_priority(b)));
+    for (final row in rows) {
+      final net = network!;
+      final me = self!;
+      final content = row['data'] as Uint8List;
+      if (same(content.sublist(2, 10), net.id) &&
+          !net.roster.members.any(
+            (m) => same(m.node, content.sublist(10, 18)),
+          )) {
+        continue;
+      }
+      try {
+        final envelope = crypto.decrypt(net, store.identity, me.node, content);
+        if (envelope.kind == PayloadKind.roster) {
+          final roster = crypto.readRoster(
+            net.id,
+            envelope.body,
+            trustedAdmin: net.roster.admin.signing,
+          );
+          if (same(envelope.origin, net.roster.admin.node) &&
+              roster.version > net.roster.version &&
+              roster.members.any(me.matches) &&
+              net.roster.members.every((m) => roster.members.any(m.matches))) {
+            await store.save({'roster': encode64(roster.encoded)});
+          }
+        } else {
+          await store.db.transaction((txn) async {
+            if (await _acceptPayload(txn, net, me, envelope)) {
+              await txn.delete(
+                'pending',
+                where: 'id=?',
+                whereArgs: [row['id']],
+              );
+            }
+          });
+          continue;
+        }
+      } on FormatException {
+        // Invalid data is discarded without granting an application receipt.
+      } on SodiumException {
+        // Authentication or decryption failed.
+      } on TypeError {
+        // Malformed fields from a peer are discarded.
+      }
+      await store.db.delete('pending', where: 'id=?', whereArgs: [row['id']]);
+    }
+  }
+
+  int _priority(Map<String, Object?> row) =>
+      (row['data'] as Uint8List)[1] == PayloadKind.roster.index + 1 ? 0 : 1;
+
+  Future<bool> _acceptPayload(
+    DatabaseExecutor db,
+    Network net,
+    Member me,
+    Envelope envelope,
+  ) async {
+    final id = hex(envelope.id);
+    final origin = hex(envelope.origin);
+    final sender = net.roster.members.singleWhere((m) => m.id == origin);
+    if (envelope.kind == PayloadKind.receipt) {
+      if (envelope.body.length != 16) return true;
+      final original = hex(envelope.body);
+      final rows = await db.query(
+        'outbox',
+        where: 'id=? AND dest=? AND ref IS NOT NULL',
+        whereArgs: [original, origin],
+      );
+      if (rows.isEmpty) return true;
+      await db.insert('receipts', {
+        'id': original,
+        'ref': rows.first['ref'],
+        'dest': origin,
+      }, conflictAlgorithm: ConflictAlgorithm.ignore);
+      await db.delete('outbox', where: 'id=?', whereArgs: [original]);
+      return true;
+    }
+    final value = Map<String, dynamic>.from(
+      jsonDecode(utf8.decode(envelope.body)) as Map,
+    );
+    final content = decode64(value['data'] as String);
+    if (content.isEmpty ||
+        (envelope.kind == PayloadKind.text && content.length > maxTextBytes)) {
+      return true;
+    }
+    if (envelope.kind == PayloadKind.audio && !Voice.valid(content)) {
+      return true;
+    }
+    if (envelope.kind == PayloadKind.text) utf8.decode(content);
+    var room = value['all'] == true ? allRoom : origin;
+    Room? group;
+    if (value['group'] != null) {
+      final raw = Map<String, dynamic>.from(value['group'] as Map);
+      final candidate = _room('', raw);
+      final ids = candidate.members;
+      if (ids.length < 3 ||
+          ids.length > TramaCrypto.maxMembers ||
+          ids.toSet().length != ids.length ||
+          !ids.contains(me.id) ||
+          !ids.contains(origin) ||
+          ids.any((id) => !RegExp(r'^[0-9a-f]{16}$').hasMatch(id)) ||
+          candidate.name.isEmpty ||
+          utf8.encode(candidate.name).length > 48) {
+        return true;
+      }
+      final canonical = _groupData(candidate);
+      room = _groupId(canonical);
+      group = (id: room, name: candidate.name, members: ids);
+    }
+    final receiptId = crypto.sodium.crypto.genericHash(
+      message: bytes([
+        ...utf8.encode('trama-receipt-v1'),
+        ...me.node,
+        ...envelope.id,
+      ]),
+      outLen: 16,
+    );
+    final receipt = await db.query(
+      'outbox',
+      columns: ['id'],
+      where: 'id=?',
+      whereArgs: [hex(receiptId)],
+    );
+    if (receipt.isEmpty) {
+      final count = Sqflite.firstIntValue(
+        await db.rawQuery('SELECT count(*) FROM outbox'),
+      )!;
+      if (count >= maxOutbox &&
+          await db.rawDelete(
+                'DELETE FROM outbox WHERE rowid=(SELECT min(rowid) FROM outbox WHERE ref IS NULL AND uploaded=1)',
+              ) ==
+              0) {
+        return false;
+      }
+      await _queue(
+        db,
+        net,
+        sender,
+        PayloadKind.receipt,
+        envelope.id,
+        envelopeId: receiptId,
+      );
+    }
+    if (group != null) await _saveRoom(db, group);
+    await _saveMessage(db, id, room, origin, envelope.kind, content);
+    return true;
+  }
+
+  @override
+  void dispose() {
+    _timer.cancel();
+    radio.disconnected = null;
+    unawaited(radio.close());
+    super.dispose();
+  }
+}
