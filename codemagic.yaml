@@ -7,6 +7,7 @@ definitions:
         set -euo pipefail
         flutter config --enable-swift-package-manager
         flutter pub get --enforce-lockfile
+        dart tool/prepare_ios.dart
         flutter analyze --fatal-infos
         if ! brew list --versions libsodium >/dev/null; then
           brew install libsodium

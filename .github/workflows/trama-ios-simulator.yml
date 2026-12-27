@@ -72,7 +72,22 @@ jobs:
                 select(.key | startswith("com.apple.CoreSimulator.SimRuntime.iOS-26")) |
                 .value[] | select(.name | startswith("iPhone"))][0].udid'
           )"
+          xcrun simctl list devices available | grep -F "$device"
           xcrun simctl boot "$device"
           xcrun simctl bootstatus "$device" -b
-          xcrun simctl install "$device" build/ios/iphonesimulator/Runner.app
-          xcrun simctl launch "$device" app.trama.trama
+          mkdir "$RUNNER_TEMP/trama"
+          ditto -x -k build/ios/Trama-iOS-simulador.zip "$RUNNER_TEMP/trama"
+          xcrun simctl install "$device" "$RUNNER_TEMP/trama/Runner.app"
+          launch="$(xcrun simctl launch "$device" app.trama.trama)"
+          echo "$launch"
+          sleep 8
+          kill -0 "${launch##*: }"
+          xcrun simctl io "$device" screenshot "$RUNNER_TEMP/Trama-iOS-simulador.png"
+
+      - name: Upload the simulator screenshot
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Trama-iOS-simulator-screenshot
+          path: ${{ runner.temp }}/Trama-iOS-simulador.png
+          if-no-files-found: error
+          retention-days: 30

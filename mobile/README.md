@@ -21,7 +21,8 @@ Use um Mac com Xcode e Flutter 3.41.6 configurados. Rode os comandos dentro de `
 
 ```bash
 flutter config --enable-swift-package-manager
-flutter pub get
+flutter pub get --enforce-lockfile
+dart tool/prepare_ios.dart
 flutter build ios --simulator --debug
 ```
 
