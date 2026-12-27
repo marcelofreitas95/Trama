@@ -11,7 +11,7 @@ permissions:
 jobs:
   simulator:
     name: Build and launch on iOS Simulator
-    runs-on: macos-26
+    runs-on: macos-latest
     timeout-minutes: 35
     defaults:
       run:
