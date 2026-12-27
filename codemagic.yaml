@@ -36,6 +36,13 @@ workflows:
       - mobile/build/ios/Trama-iOS-simulador.zip
 
   ios-development:
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: 'build/codemagic-iphone-1.1.0-2'
+          include: true
+          source: true
     name: IPA de desenvolvimento para o iPhone registrado
     instance_type: mac_mini_m2
     max_build_duration: 60
