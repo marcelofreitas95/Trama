@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:sodium_libs/sodium_libs.dart';
 import 'package:sqflite/sqflite.dart';
 
@@ -18,6 +20,21 @@ const maxPending = 64;
 const retainedControls = 24;
 
 typedef Room = ({String id, String name, List<String> members});
+Room privateRoom(Member peer) =>
+    (id: peer.id, name: peer.name, members: [peer.id]);
+bool isPrivate(Room room) => room.id != allRoom && !room.id.startsWith('g');
+
+List<Member> recipientsFor(Room room, List<Member> peers) {
+  if (room.id == allRoom) return peers;
+  // A direct conversation is strictly addressed by its peer ID.
+  return peers
+      .where(
+        (m) => isPrivate(room) ? m.id == room.id : room.members.contains(m.id),
+      )
+      .toList();
+}
+
+typedef Conversation = ({Room room, ChatMessage? last, int unread});
 typedef ChatMessage = ({
   String id,
   String origin,
@@ -29,22 +46,136 @@ typedef ChatMessage = ({
   int delivered,
 });
 
-final class TramaController extends ChangeNotifier {
+final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
   TramaController(this.store) {
+    WidgetsBinding.instance.addObserver(this);
+    radio.changed = _requestSync;
+    radio.wifiChanged = () {
+      _lastWifi = null;
+      _requestSync();
+    };
     radio.disconnected = () {
+      if (_disposed || _manualDisconnect) return;
+      if (info != null && defaultTargetPlatform == TargetPlatform.android) {
+        unawaited(_platform('reconnecting'));
+        _serviceTimeout ??= Timer(const Duration(minutes: 2), () {
+          _serviceTimeout = null;
+          if (info == null) unawaited(_platform('stop'));
+        });
+      }
       info = null;
       wifiInfo = null;
       synced = false;
       notifyListeners();
+      _retry(soon: true);
     };
-    _timer = Timer.periodic(const Duration(seconds: 4), (_) {
-      if (info != null && error == null && !busy) unawaited(synchronize());
-    });
+    scheduleMicrotask(_resume);
   }
 
   final TramaStore store;
   final radio = TramaRadio();
-  late final Timer _timer;
+  Timer? _timer;
+  Timer? _serviceTimeout;
+  bool _disposed = false;
+  bool _manualDisconnect = false;
+  bool _requested = false;
+  bool _background = false;
+  bool _syncing = false;
+  bool get foregroundBusy => busy && !_syncing;
+  DateTime? _lastWifi;
+  static const _channel = MethodChannel('app.trama/background');
+
+  Future<void> _platform(String method) async {
+    try {
+      await _channel.invokeMethod<void>(method);
+    } on PlatformException {
+      // OS background limits must not interrupt a foreground transfer.
+    } on MissingPluginException {
+      // Desktop tests have no native service.
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _background = state != AppLifecycleState.resumed;
+    if (!_background) _resume();
+  }
+
+  void _resume() {
+    if (_disposed || _manualDisconnect) return;
+    if (info != null) {
+      unawaited(_platform('start'));
+      if (!radio.usingWifi) _lastWifi = null;
+      _requestSync();
+    } else if (!busy && savedDevice != null) {
+      unawaited(connect(savedDevice!));
+    }
+  }
+
+  void _retry({bool soon = false}) {
+    _timer?.cancel();
+    if (_disposed || _manualDisconnect || savedDevice == null) return;
+    _timer = Timer(Duration(seconds: soon ? 1 : 12), () {
+      if (busy) {
+        _retry();
+      } else if (!_background ||
+          defaultTargetPlatform == TargetPlatform.android) {
+        _resume();
+      }
+    });
+  }
+
+  void _requestSync() {
+    if (_disposed || info == null) return;
+    _requested = true;
+    _timer?.cancel();
+    if (!busy) _timer = Timer(Duration.zero, _drain);
+  }
+
+  void _scheduleNext() {
+    if (_disposed || info == null) return;
+    _timer?.cancel();
+    final preparing =
+        !radio.usingWifi &&
+        info!.supportsEvents &&
+        _lastWifi == null &&
+        (wifiInfo?.link == WifiLink.connecting ||
+            wifiInfo?.link == WifiLink.connected);
+    _timer = Timer(
+      _requested
+          ? Duration.zero
+          : Duration(
+              seconds: !radio.listening
+                  ? 2
+                  : preparing
+                  ? 3
+                  : 25,
+            ),
+      _drain,
+    );
+  }
+
+  Future<void> _drain() async {
+    if (info == null || _disposed) return;
+    if (busy) {
+      _requested = true;
+      return;
+    }
+    _requested = false;
+    _syncing = true;
+    try {
+      await _run(_sync);
+    } finally {
+      _syncing = false;
+      _scheduleNext();
+    }
+  }
+
+  @override
+  void notifyListeners() {
+    if (!_disposed) super.notifyListeners();
+  }
+
   TramaCrypto get crypto => store.crypto;
   Member? get self => store.self;
   Map<String, dynamic>? get _networkChange =>
@@ -67,7 +198,7 @@ final class TramaController extends ChangeNotifier {
     while (wait && _operation != null) {
       await _operation!.future;
     }
-    if (busy) return null;
+    if (busy || _disposed) return null;
     final operation = _operation = Completer<void>();
     error = null;
     notifyListeners();
@@ -85,43 +216,93 @@ final class TramaController extends ChangeNotifier {
       _operation = null;
       operation.complete();
       notifyListeners();
+      if (_requested && !_syncing) _scheduleNext();
     }
     return null;
   }
 
   Future<void> connect(String device) async => _run(() async {
+    _manualDisconnect = false;
+    _timer?.cancel();
+    _lastWifi = null;
     synced = false;
     info = null;
     wifiInfo = null;
-    final found = await radio.connect(device);
+    final RadioInfo found;
+    try {
+      found = await radio.connect(
+        device,
+        pairing: device == savedDevice
+            ? store.profile['localRadio'] as String?
+            : null,
+      );
+    } catch (_) {
+      _retry();
+      rethrow;
+    }
     final bound = store.profile['node'] as String?;
     if (bound != null && !same(decode64(bound), found.node)) {
       await radio.close();
       throw const RadioException('Este celular está vinculado a outro rádio.');
     }
-    await store.save({'device': device, 'node': encode64(found.node)});
+    await store.save({
+      'device': device,
+      'node': encode64(found.node),
+      'localRadio': ?radio.activePairing,
+    });
+    if (!radio.connected) {
+      _retry(soon: true);
+      return;
+    }
     info = found;
-    if (network != null || changingNetwork) {
-      await _sync();
-    } else {
-      await _refreshWifi(found);
+    _serviceTimeout?.cancel();
+    _serviceTimeout = null;
+    if (!_background || defaultTargetPlatform == TargetPlatform.android) {
+      unawaited(_platform('start'));
+    }
+    try {
+      if (network != null || changingNetwork) {
+        await _sync();
+      } else {
+        await _refreshWifi(found);
+      }
+    } finally {
+      _scheduleNext();
     }
   });
 
   Future<void> disconnect() async => _run(() async {
+    _manualDisconnect = true;
+    _timer?.cancel();
+    _serviceTimeout?.cancel();
+    _serviceTimeout = null;
+    unawaited(_platform('stop'));
     await radio.close();
     info = null;
     wifiInfo = null;
     synced = false;
   });
 
-  Future<List<WifiAccessPoint>?> scanWifi() => _run(radio.scanWifi);
+  Future<List<WifiAccessPoint>?> scanWifi() => _run(radio.scanWifi, wait: true);
 
   Future<void> _refreshWifi(RadioInfo current) async {
     if (!current.supportsWifi) return;
     try {
       final status = await radio.wifiInfo();
-      if (identical(info, current)) wifiInfo = status;
+      if (!identical(info, current)) return;
+      _lastWifi = status.link == WifiLink.connecting ? null : DateTime.now();
+      wifiInfo = status;
+      if (status.link == WifiLink.connected &&
+          current.supportsEvents &&
+          !radio.usingWifi) {
+        final record = await radio.preferWifi();
+        // The TLS identity can take a moment to initialize on first boot.
+        if (record == null) _lastWifi = null;
+        if (record != null && store.profile['localRadio'] != record) {
+          await store.save({'localRadio': record});
+        }
+        if (record != null) _requestSync();
+      }
     } catch (_) {
       // Keep the last confirmed Wi-Fi status if the optional read fails.
     }
@@ -129,10 +310,30 @@ final class TramaController extends ChangeNotifier {
 
   Future<WifiInfo?> configureWifi(List<int> ssid, String password) =>
       _run(() async {
+        if (radio.usingWifi) {
+          // Changing SSID tears down the station interface. Keep the bonded
+          // path until the ESP32 confirms association with the new network.
+          try {
+            final found = await radio.connect(savedDevice!);
+            if (!same(found.node, info!.node)) {
+              await radio.close();
+              throw const RadioException(
+                'O rádio encontrado não é o rádio vinculado.',
+              );
+            }
+            info = found;
+          } catch (_) {
+            info = null;
+            _retry(soon: true);
+            rethrow;
+          }
+        }
         final result = await radio.configureWifi(ssid, password);
         if (info != null) wifiInfo = result;
+        _lastWifi = null;
+        _requestSync();
         return result;
-      });
+      }, wait: true);
 
   Future<void> name(String name) async => _run(() async {
     final current = info;
@@ -169,7 +370,7 @@ final class TramaController extends ChangeNotifier {
       );
     }
     return InviteSession.open(crypto, store.identity, net, (request) async {
-      if (busy) return null;
+      if (foregroundBusy) return null;
       final code = await _run(() async {
         final current = network;
         if (current == null ||
@@ -178,7 +379,7 @@ final class TramaController extends ChangeNotifier {
           throw const FormatException('A rede mudou. Abra um novo convite.');
         }
         return _issueInvite(current, request);
-      });
+      }, wait: true);
       if (code == null) throw const FormatException('Convite recusado.');
       return code;
     });
@@ -300,6 +501,7 @@ final class TramaController extends ChangeNotifier {
     final updated = Network(net.id, net.epoch, net.linkKey, roster);
     final invite = crypto.makeInvite(updated, request, store.identity);
     if (!registered) await store.save(store.networkSettings(updated));
+    if (!registered) _requestSync();
     return invite;
   }
 
@@ -342,6 +544,7 @@ final class TramaController extends ChangeNotifier {
     final updated = Network(net.id, net.epoch + 1, crypto.random(32), roster);
     await store.save(store.networkSettings(updated));
     synced = false;
+    _requestSync();
   });
 
   String rekeyCode(Member member) {
@@ -379,8 +582,7 @@ final class TramaController extends ChangeNotifier {
           name: 'Toda a rede',
           members: peers.map((m) => m.id).toList(),
         ),
-      for (final peer in peers)
-        (id: peer.id, name: peer.name, members: [peer.id]),
+      for (final peer in peers) privateRoom(peer),
     ];
   }
 
@@ -422,32 +624,74 @@ final class TramaController extends ChangeNotifier {
     }, conflictAlgorithm: ConflictAlgorithm.ignore);
   }
 
-  Future<List<ChatMessage>> history(String room) async {
-    final rows = await store.db.rawQuery(
+  static const _messages =
       'SELECT m.*, '
       '(SELECT count(*) FROM outbox WHERE ref=m.id AND uploaded=0) AS waiting, '
       '(SELECT count(*) FROM outbox WHERE ref=m.id AND uploaded=1) AS onradio, '
       '(SELECT count(*) FROM receipts WHERE ref=m.id) AS delivered '
-      'FROM messages m WHERE room=? ORDER BY created DESC, m.rowid DESC LIMIT 150',
+      'FROM messages m ';
+
+  Future<List<Conversation>> conversations() async {
+    final rooms = await this.rooms();
+    final rows = await store.db.rawQuery(
+      '$_messages WHERE m.rowid IN (SELECT (SELECT rowid FROM messages '
+      'WHERE room=r.room ORDER BY created DESC, rowid DESC LIMIT 1) '
+      'FROM (SELECT DISTINCT room FROM messages) r) ORDER BY m.created DESC, m.rowid DESC',
+    );
+    final unread = {
+      for (final row in await store.db.rawQuery(
+        'SELECT room, count(*) AS n FROM messages WHERE unread=1 GROUP BY room',
+      ))
+        row['room']: row['n'] as int,
+    };
+    final remaining = {for (final room in rooms) room.id: room};
+    final result = <Conversation>[];
+    for (final row in rows) {
+      final room = remaining.remove(row['room']);
+      if (room == null) continue;
+      result.add((
+        room: room,
+        last: _message(row),
+        unread: unread[room.id] ?? 0,
+      ));
+    }
+    return [
+      ...result,
+      for (final room in remaining.values) (room: room, last: null, unread: 0),
+    ];
+  }
+
+  Future<void> markRead(String room, List<String> ids) async {
+    if (_background || ids.isEmpty) return;
+    final changed = await store.db.rawUpdate(
+      'UPDATE messages SET unread=0 WHERE room=? AND unread=1 AND id IN (${List.filled(ids.length, '?').join(',')})',
+      [room, ...ids],
+    );
+    if (changed > 0) notifyListeners();
+  }
+
+  Future<List<ChatMessage>> history(String room) async {
+    final rows = await store.db.rawQuery(
+      '$_messages WHERE room=? ORDER BY created DESC, m.rowid DESC LIMIT 150',
       [room],
     );
-    return rows.map((row) {
-      final id = row['id'] as String;
-      final payload = store.unseal(
-        'message:$id:$room',
-        row['data'] as Uint8List,
-      );
-      return (
-        id: id,
-        origin: payload['origin'] as String,
-        kind: PayloadKind.values[payload['kind'] as int],
-        body: decode64(payload['body'] as String),
-        time: DateTime.fromMillisecondsSinceEpoch(row['created'] as int),
-        waiting: row['waiting'] as int,
-        onRadio: row['onradio'] as int,
-        delivered: row['delivered'] as int,
-      );
-    }).toList();
+    return rows.map(_message).toList();
+  }
+
+  ChatMessage _message(Map<String, Object?> row) {
+    final room = row['room'] as String;
+    final id = row['id'] as String;
+    final payload = store.unseal('message:$id:$room', row['data'] as Uint8List);
+    return (
+      id: id,
+      origin: payload['origin'] as String,
+      kind: PayloadKind.values[payload['kind'] as int],
+      body: decode64(payload['body'] as String),
+      time: DateTime.fromMillisecondsSinceEpoch(row['created'] as int),
+      waiting: row['waiting'] as int,
+      onRadio: row['onradio'] as int,
+      delivered: row['delivered'] as int,
+    );
   }
 
   Future<bool?> send(Room room, PayloadKind kind, Uint8List content) => _run(
@@ -463,9 +707,7 @@ final class TramaController extends ChangeNotifier {
       if (kind == PayloadKind.audio && !Voice.valid(content)) {
         throw const FormatException('Formato de áudio incompatível.');
       }
-      final recipients = peers
-          .where((m) => room.id == allRoom || room.members.contains(m.id))
-          .toList();
+      final recipients = recipientsFor(room, peers);
       if (recipients.isEmpty) {
         throw const FormatException('A conversa não tem destinatários ativos.');
       }
@@ -493,8 +735,10 @@ final class TramaController extends ChangeNotifier {
           await _queue(txn, net, recipient, kind, wire, ref: messageId);
         }
       });
+      _requestSync();
       return true;
     },
+    wait: true,
   );
 
   Future<void> _saveMessage(
@@ -508,6 +752,7 @@ final class TramaController extends ChangeNotifier {
     await db.insert('messages', {
       'id': id,
       'room': room,
+      'unread': origin == self?.id ? 0 : 1,
       'created': DateTime.now().millisecondsSinceEpoch,
       'data': store.seal('message:$id:$room', {
         'origin': origin,
@@ -542,7 +787,11 @@ final class TramaController extends ChangeNotifier {
     }, conflictAlgorithm: ConflictAlgorithm.ignore);
   }
 
-  Future<void> synchronize() async => _run(_sync);
+  Future<void> synchronize() async {
+    _lastWifi = null;
+    if (busy) return _requestSync();
+    await _drain();
+  }
 
   Future<void> _sync() async {
     if (info == null) {
@@ -550,7 +799,12 @@ final class TramaController extends ChangeNotifier {
     }
     final status = await radio.info();
     info = status;
-    await _refreshWifi(status);
+    if (_lastWifi == null ||
+        DateTime.now().difference(_lastWifi!).inSeconds >=
+            (radio.usingWifi ? 30 : 20)) {
+      await _refreshWifi(status);
+    }
+    if (info == null) return;
     final configured = changingNetwork
         ? await _completeNetworkChange(status)
         : status;
@@ -559,7 +813,8 @@ final class TramaController extends ChangeNotifier {
     if (!configured.storageReady) {
       throw const RadioException('Inicialize o LittleFS do rádio.');
     }
-    if (!synced || configured.epoch != net.epoch) {
+    final provisioning = !synced || configured.epoch != net.epoch;
+    if (provisioning) {
       synced = false;
       if (net.epoch != configured.epoch && !configured.canProvision) {
         throw const RadioException(
@@ -583,7 +838,8 @@ final class TramaController extends ChangeNotifier {
       }
       synced = true;
     }
-    for (var index = 0; index < 4; index++) {
+    var received = 0;
+    for (var index = 0; index < 4 && index < configured.inbox; index++) {
       final next = await radio.next();
       if (next == null) break;
       final id = hex(next.id);
@@ -607,9 +863,12 @@ final class TramaController extends ChangeNotifier {
         return true;
       });
       if (!saved) break;
+      received++;
+      await _processPending();
+      notifyListeners();
       await radio.acknowledge(next.id);
     }
-    await _processPending();
+    if (received == 0) await _processPending();
     await _queueRoster();
     var slots = 24 - configured.outbox;
     final uploads = await store.db.query(
@@ -634,7 +893,13 @@ final class TramaController extends ChangeNotifier {
       'WHERE ref IS NULL AND uploaded=1 ORDER BY rowid DESC LIMIT -1 OFFSET ?)',
       [retainedControls],
     );
-    info = await radio.info();
+    if (provisioning || uploads.isNotEmpty || received > 0) {
+      info = await radio.info();
+      if ((received > 0 && info!.inbox > 0) ||
+          (uploads.length == 4 && info!.outbox < 24)) {
+        _requestSync();
+      }
+    }
   }
 
   Future<void> _queueRoster() async {
@@ -714,15 +979,28 @@ final class TramaController extends ChangeNotifier {
             await store.save({'roster': encode64(roster.encoded)});
           }
         } else {
-          await store.db.transaction((txn) async {
+          final newMessage = await store.db.transaction((txn) async {
+            final isChat =
+                envelope.kind == PayloadKind.text ||
+                envelope.kind == PayloadKind.audio;
+            Future<bool> exists() async => (await txn.query(
+              'messages',
+              columns: ['id'],
+              where: 'id=?',
+              whereArgs: [row['id']],
+            )).isNotEmpty;
+            final unseen = isChat && !await exists();
             if (await _acceptPayload(txn, net, me, envelope)) {
               await txn.delete(
                 'pending',
                 where: 'id=?',
                 whereArgs: [row['id']],
               );
+              return unseen && await exists();
             }
+            return false;
           });
+          if (newMessage && _background) unawaited(_platform('message'));
           continue;
         }
       } on FormatException {
@@ -838,7 +1116,13 @@ final class TramaController extends ChangeNotifier {
 
   @override
   void dispose() {
-    _timer.cancel();
+    _disposed = true;
+    WidgetsBinding.instance.removeObserver(this);
+    _timer?.cancel();
+    _serviceTimeout?.cancel();
+    radio.changed = null;
+    radio.wifiChanged = null;
+    unawaited(_platform('stop'));
     radio.disconnected = null;
     unawaited(radio.close());
     super.dispose();

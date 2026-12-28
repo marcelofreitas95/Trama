@@ -3,7 +3,7 @@ name: Trama iPhone build
 on:
   push:
     branches:
-      - build/ios-iphone-1.1.2-4
+      - build/ios-iphone-1.2.0-5
 
 permissions:
   contents: read
@@ -47,21 +47,21 @@ jobs:
           flutter build ios --release --no-codesign --no-pub
           app=build/ios/iphoneos/Runner.app
           test "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")" = app.trama.trama
-          test "$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist")" = 1.1.2
-          test "$(plutil -extract CFBundleVersion raw "$app/Info.plist")" = 4
+          test "$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist")" = 1.2.0
+          test "$(plutil -extract CFBundleVersion raw "$app/Info.plist")" = 5
           test "$(xcrun lipo -archs "$app/Runner")" = arm64
           xcrun vtool -show-build "$app/Runner" | grep -E 'platform[[:space:]]+IOS$'
           mkdir -p "$RUNNER_TEMP/iphone/Payload"
           ditto "$app" "$RUNNER_TEMP/iphone/Payload/Trama.app"
           ditto -c -k --keepParent "$RUNNER_TEMP/iphone/Payload" \
-            build/ios/Trama-iPhone-1.1.2+4-sem-assinatura.ipa
-          shasum -a 256 build/ios/Trama-iPhone-1.1.2+4-sem-assinatura.ipa
+            build/ios/Trama-iPhone-1.2.0+5-sem-assinatura.ipa
+          shasum -a 256 build/ios/Trama-iPhone-1.2.0+5-sem-assinatura.ipa
 
       - name: Upload the unsigned iPhone IPA
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: Trama-iPhone-1.1.2+4-sem-assinatura
-          path: mobile/build/ios/Trama-iPhone-1.1.2+4-sem-assinatura.ipa
+          name: Trama-iPhone-1.2.0+5-sem-assinatura
+          path: mobile/build/ios/Trama-iPhone-1.2.0+5-sem-assinatura.ipa
           if-no-files-found: error
           compression-level: 0
           retention-days: 30

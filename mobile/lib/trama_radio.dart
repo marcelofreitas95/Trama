@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_reactive_ble/flutter_reactive_ble.dart';
 
 import 'trama_crypto.dart';
+import 'local_radio.dart';
 
 final class RadioInfo {
   RadioInfo(Uint8List data)
@@ -29,7 +30,11 @@ final class RadioInfo {
   bool get canProvision => flags & 16 != 0;
   bool get supportsWifi => flags & 32 != 0;
   bool get canClearNetwork => flags & 64 != 0;
+  bool get supportsEvents => flags & 128 != 0;
 }
+
+int blePayload(int mtu, {required bool upgraded}) =>
+    upgraded ? (mtu - 3).clamp(20, 180) : 20;
 
 enum WifiLink { off, connecting, connected, disconnected }
 
@@ -62,9 +67,20 @@ final class TramaRadio {
   static final service = Uuid.parse('e21b1000-7eb3-4d65-9e13-750f73db447a');
   static final _write = Uuid.parse('e21b1001-7eb3-4d65-9e13-750f73db447a');
   static final _read = Uuid.parse('e21b1002-7eb3-4d65-9e13-750f73db447a');
+  static final _events = Uuid.parse('e21b1003-7eb3-4d65-9e13-750f73db447a');
 
-  final _ble = FlutterReactiveBle();
+  late final _ble = FlutterReactiveBle();
+  LocalRadio? _local;
+  bool get usingWifi => _local != null;
+  String? _pairing;
+  String? get activePairing => usingWifi ? _pairing : null;
+  bool get connected => usingWifi || _device != null;
   StreamSubscription<ConnectionStateUpdate>? _connection;
+  StreamSubscription<List<int>>? _subscription;
+  int _payload = 20;
+  bool listening = false;
+  void Function()? changed;
+  void Function()? wifiChanged;
   String? _device;
   int _sequence = 0;
   void Function()? disconnected;
@@ -97,18 +113,28 @@ final class TramaRadio {
     );
   }
 
-  Future<RadioInfo> connect(String id) async {
-    await _permission();
+  Future<RadioInfo> connect(String id, {String? pairing}) async {
     await close();
+    if (pairing != null) {
+      try {
+        final saved = LocalPairing(decode64(pairing));
+        try {
+          await _useWifi(saved);
+        } catch (_) {
+          await close();
+          final discovered = await saved.rediscover();
+          if (discovered == null) rethrow;
+          await _useWifi(discovered);
+        }
+        return await info();
+      } catch (_) {
+        await close();
+      }
+    }
+    await _permission();
     final connected = Completer<void>();
     _connection = _ble
-        .connectToDevice(
-          id: id,
-          connectionTimeout: const Duration(seconds: 20),
-          servicesWithCharacteristicsToDiscover: {
-            service: [_write, _read],
-          },
-        )
+        .connectToDevice(id: id, connectionTimeout: const Duration(seconds: 20))
         .listen(
           (update) {
             if (update.connectionState == DeviceConnectionState.connected) {
@@ -142,7 +168,9 @@ final class TramaRadio {
       final deadline = DateTime.now().add(const Duration(seconds: 65));
       while (true) {
         try {
-          return await info();
+          final current = await info();
+          if (current.supportsEvents) await _listen(id);
+          return current;
         } catch (_) {
           if (_device != id || DateTime.now().isAfter(deadline)) rethrow;
           await Future<void>.delayed(const Duration(milliseconds: 650));
@@ -154,19 +182,121 @@ final class TramaRadio {
     }
   }
 
+  Future<void> _listen(String id) async {
+    try {
+      final mtu = await _ble.requestMtu(deviceId: id, mtu: 185);
+      _payload = blePayload(mtu, upgraded: true);
+    } catch (_) {
+      _payload = 20;
+    }
+    if (_device != id) return;
+    void fallback() {
+      if (_device != id) return;
+      listening = false;
+      changed?.call();
+    }
+
+    try {
+      listening = true;
+      _subscription = _ble
+          .subscribeToCharacteristic(
+            QualifiedCharacteristic(
+              serviceId: service,
+              characteristicId: _events,
+              deviceId: id,
+            ),
+          )
+          .listen(
+            (value) {
+              if (_device != id || value.isEmpty) return;
+              if (value.first & 2 != 0) {
+                wifiChanged?.call();
+              } else {
+                changed?.call();
+              }
+            },
+            onError: (Object _) => fallback(),
+            onDone: fallback,
+            cancelOnError: true,
+          );
+    } catch (_) {
+      fallback();
+    }
+  }
+
+  Future<String?> preferWifi() async {
+    if (usingWifi || _device == null) return null;
+    final record = BytesBuilder();
+    while (record.length < 68) {
+      final chunk = await _command(14, [record.length]);
+      if (chunk == null || chunk.isEmpty || chunk.length > 18) return null;
+      record.add(chunk);
+    }
+    final pairing = LocalPairing(record.takeBytes());
+    await _useWifi(pairing);
+    return encode64(pairing.data);
+  }
+
+  Future<void> _useWifi(LocalPairing pairing) async {
+    final local = await LocalRadio.connect(pairing);
+    _local = local;
+    _pairing = encode64(pairing.data);
+    local.changed = () => changed?.call();
+    local.disconnected = () {
+      if (_local != local) return;
+      _local = null;
+      _pairing = null;
+      listening = false;
+      disconnected?.call();
+    };
+    await _closeBle();
+    if (_local != local) {
+      throw const RadioException(
+        'A conexão Wi-Fi com o rádio foi interrompida.',
+      );
+    }
+    _payload = 1024;
+    listening = true;
+  }
+
   Future<void> close() async {
+    final local = _local;
+    _local = null;
+    _pairing = null;
+    local?.close();
+    await _closeBle();
+  }
+
+  Future<void> _closeBle() async {
     _device = null;
+    listening = false;
+    _payload = 20;
+    final subscription = _subscription;
+    _subscription = null;
     final previous = _connection;
     _connection = null;
-    await previous?.cancel();
+    try {
+      await subscription?.cancel();
+    } finally {
+      await previous?.cancel();
+    }
   }
 
   Future<Uint8List?> _command(int op, [List<int> args = const []]) async {
+    final sequence = _sequence++ & 0xff;
+    final value = [op, sequence, ...args];
+    final local = _local;
+    final response = local == null
+        ? await _viaBluetooth(value)
+        : await local.command(value);
+    return _decode(sequence, response);
+  }
+
+  Future<List<int>> _viaBluetooth(List<int> value) async {
     final id = _device;
     if (id == null) {
       throw const RadioException('Conecte o rádio por Bluetooth.');
     }
-    final sequence = _sequence++ & 0xff;
     QualifiedCharacteristic characteristic(Uuid uuid) =>
         QualifiedCharacteristic(
           serviceId: service,
@@ -175,9 +305,12 @@ final class TramaRadio {
         );
     await _ble.writeCharacteristicWithResponse(
       characteristic(_write),
-      value: [op, sequence, ...args],
+      value: value,
     );
-    final response = await _ble.readCharacteristic(characteristic(_read));
+    return _ble.readCharacteristic(characteristic(_read));
+  }
+
+  Uint8List? _decode(int sequence, List<int> response) {
     if (response.length < 2 || response[0] != sequence) {
       throw const RadioException(
         'A resposta do rádio ficou fora de sequência.',
@@ -328,7 +461,7 @@ final class TramaRadio {
   Future<void> _upload(int type, Uint8List value) async {
     await _command(1, [type, ...u16(value.length)]);
     for (var offset = 0; offset < value.length;) {
-      final end = (offset + 16).clamp(0, value.length);
+      final end = (offset + _payload - 4).clamp(0, value.length);
       await _command(2, [
         ...u16(offset),
         ...Uint8List.sublistView(value, offset, end),
@@ -351,7 +484,10 @@ final class TramaRadio {
     }
     final data = Uint8List(size);
     for (var offset = 0; offset < size;) {
-      final block = await _command(5, [...u16(offset), ...id]);
+      final block = await _command(_payload > 20 ? 13 : 5, [
+        ...u16(offset),
+        ...id,
+      ]);
       if (block == null || block.isEmpty || offset + block.length > size) {
         throw const RadioException('Bloco de recebimento inválido.');
       }

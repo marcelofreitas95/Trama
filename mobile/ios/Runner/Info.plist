@@ -26,10 +26,14 @@
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>bluetooth-central</string>
+	</array>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>O Trama usa Bluetooth para sincronizar mensagens com seu rádio.</string>
+	<string>O Trama usa Bluetooth para configurar o rádio e trocar mensagens quando o Wi-Fi local está indisponível.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>O Trama usa o Wi-Fi local para aceitar convites de rede por QR Code.</string>
+	<string>O Trama usa a rede local para trocar mensagens com seu rádio e aceitar convites por QR Code.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>O Trama usa a câmera para ler QR Codes de convite.</string>
 	<key>NSMicrophoneUsageDescription</key>

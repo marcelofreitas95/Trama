@@ -6,6 +6,8 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sodium/sodium.dart';
 import 'package:trama/trama_crypto.dart';
+import 'package:trama/trama_controller.dart';
+import 'package:trama/trama_radio.dart';
 import 'package:trama/trama_invite.dart';
 
 void main() {
@@ -73,6 +75,44 @@ void main() {
         fingerprint ?? crypto.adminCode(admin),
         at ?? now,
       );
+
+  test('o privado iniciado no grupo só inclui o participante escolhido', () {
+    final peers = [attendee, other];
+    final group = (
+      id: 'g12',
+      name: 'Trilha',
+      members: [admin.id, attendee.id, other.id],
+    );
+    final room = privateRoom(recipientsFor(group, peers).first);
+    expect(isPrivate(group), isFalse);
+    expect(isPrivate(room), isTrue);
+    expect(recipientsFor(room, peers), [attendee]);
+    expect(
+      recipientsFor((
+        id: room.id,
+        name: room.name,
+        members: group.members,
+      ), peers),
+      [attendee],
+    );
+    expect(recipientsFor(room, [other]), isEmpty);
+    expect(
+      recipientsFor((id: allRoom, name: 'Rede', members: <String>[]), peers),
+      peers,
+    );
+  });
+
+  test('negocia blocos maiores somente em firmware atualizado', () {
+    expect(blePayload(517, upgraded: false), 20);
+    expect(blePayload(23, upgraded: true), 20);
+    expect(blePayload(100, upgraded: true), 97);
+    expect(blePayload(185, upgraded: true), 180);
+    expect(blePayload(517, upgraded: true), 180);
+    final status = Uint8List(16);
+    expect(RadioInfo(status).supportsEvents, isFalse);
+    status[9] = 128;
+    expect(RadioInfo(status).supportsEvents, isTrue);
+  });
 
   test('o convite entrega a mesma credencial ao participante autorizado', () {
     final entered = enter();

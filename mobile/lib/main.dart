@@ -13,6 +13,8 @@ import 'trama_store.dart';
 import 'trama_voice.dart';
 import 'trama_wifi_dialog.dart';
 
+part 'conversation_widgets.dart';
+
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const TramaApp());
@@ -42,28 +44,11 @@ class _TramaAppState extends State<TramaApp> {
 
   @override
   Widget build(BuildContext context) {
-    final colors = ColorScheme.fromSeed(
-      seedColor: const Color(0xff176252),
-      surface: const Color(0xfff7f8f3),
-    );
     return MaterialApp(
       title: 'Trama',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorScheme: colors,
-        appBarTheme: AppBarTheme(
-          backgroundColor: colors.surface,
-          surfaceTintColor: Colors.transparent,
-          titleTextStyle: TextStyle(
-            color: colors.onSurface,
-            fontSize: 23,
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-        inputDecorationTheme: InputDecorationTheme(
-          border: OutlineInputBorder(borderRadius: BorderRadius.circular(16)),
-        ),
-      ),
+      theme: tramaTheme(Brightness.light),
+      darkTheme: tramaTheme(Brightness.dark),
       home: FutureBuilder(
         future: _opening,
         builder: (context, snapshot) {
@@ -103,6 +88,21 @@ class _Home extends StatefulWidget {
 
 class _HomeState extends State<_Home> {
   int _page = 0;
+
+  Future<void> _newChat() async {
+    final result = await _chooseParticipant(context, app, allowGroup: true);
+    if (!mounted || result == null) return;
+    if (result.id.isEmpty) {
+      final group = await Navigator.push<Room>(
+        context,
+        MaterialPageRoute(builder: (_) => _GroupForm(app)),
+      );
+      if (group != null && mounted) _chat(group);
+    } else {
+      _chat(result);
+    }
+  }
+
   TramaController get app => widget.app;
 
   void _chat(Room room) {
@@ -116,32 +116,60 @@ class _HomeState extends State<_Home> {
     listenable: app,
     builder: (context, _) => Scaffold(
       appBar: AppBar(
-        title: const Text('Trama'),
-        actions: [
-          Semantics(
-            label: app.info == null
-                ? 'Bluetooth desconectado'
-                : 'Bluetooth conectado',
-            child: IconButton(
-              onPressed: () => setState(() => _page = 1),
-              icon: Icon(
-                app.info == null
-                    ? Icons.bluetooth_disabled
-                    : Icons.bluetooth_connected,
+        title: Row(
+          children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(9),
+              child: Image.asset('assets/trama.png', width: 34),
+            ),
+            const SizedBox(width: 9),
+            Text(
+              'Trama',
+              style: TextStyle(
+                color: Theme.of(context).colorScheme.primary,
+                fontSize: 26,
+                fontWeight: FontWeight.w800,
+                letterSpacing: -1,
               ),
-              tooltip: 'Abrir rádio',
+            ),
+          ],
+        ),
+        actions: [
+          TextButton.icon(
+            onPressed: () => setState(() => _page = 1),
+            icon: Icon(
+              app.info == null
+                  ? Icons.portable_wifi_off
+                  : app.radio.usingWifi
+                  ? Icons.wifi_rounded
+                  : Icons.bluetooth_connected_rounded,
+              size: 18,
+            ),
+            label: Text(
+              app.info == null
+                  ? 'Sem rádio'
+                  : app.radio.usingWifi
+                  ? 'Wi-Fi'
+                  : 'Bluetooth',
             ),
           ),
-          const SizedBox(width: 12),
+          const SizedBox(width: 8),
         ],
         bottom: PreferredSize(
-          preferredSize: const Size.fromHeight(3),
+          preferredSize: const Size.fromHeight(2),
           child: SizedBox(
-            height: 3,
-            child: app.busy ? const LinearProgressIndicator() : null,
+            height: 2,
+            child: app.foregroundBusy ? const LinearProgressIndicator() : null,
           ),
         ),
       ),
+      floatingActionButton: _page == 0 && app.peers.isNotEmpty
+          ? FloatingActionButton(
+              onPressed: _newChat,
+              tooltip: 'Nova conversa',
+              child: const Icon(Icons.add_comment_rounded),
+            )
+          : null,
       body: SafeArea(
         bottom: false,
         child: Column(
@@ -151,7 +179,15 @@ class _HomeState extends State<_Home> {
               child: IndexedStack(
                 index: _page,
                 children: [
-                  _conversations(),
+                  _Conversations(
+                    app,
+                    _chat,
+                    () => setState(
+                      () => _page = app.info == null && app.network == null
+                          ? 1
+                          : 2,
+                    ),
+                  ),
                   _RadioPage(app),
                   _NetworkPage(app),
                 ],
@@ -183,101 +219,11 @@ class _HomeState extends State<_Home> {
       ),
     ),
   );
-
-  Widget _conversations() => FutureBuilder(
-    future: app.network == null ? null : app.rooms(),
-    builder: (context, snapshot) {
-      final rooms = snapshot.data ?? [];
-      return ListView(
-        padding: const EdgeInsets.fromLTRB(20, 20, 20, 30),
-        children: [
-          _Heading(
-            'Conversas',
-            action: app.peers.length < 2 || app.busy
-                ? null
-                : IconButton.filledTonal(
-                    tooltip: 'Novo grupo',
-                    onPressed: () async {
-                      final room = await Navigator.push<Room>(
-                        context,
-                        MaterialPageRoute(builder: (_) => _GroupForm(app)),
-                      );
-                      if (room != null && mounted) _chat(room);
-                    },
-                    icon: const Icon(Icons.group_add_outlined),
-                  ),
-          ),
-          if (snapshot.hasError)
-            const _Alert('Não foi possível carregar as conversas.'),
-          if (rooms.isEmpty && !snapshot.hasError)
-            _Panel(
-              icon: Icons.forum_outlined,
-              title: app.network == null
-                  ? 'Configure sua rede'
-                  : 'Convide alguém',
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    app.network == null
-                        ? 'Conecte seu rádio por Bluetooth para criar uma rede ou entrar por QR Code.'
-                        : 'O primeiro convite libera a troca de mensagens offline entre os rádios.',
-                  ),
-                  const SizedBox(height: 14),
-                  FilledButton.tonal(
-                    onPressed: () => setState(
-                      () => _page = app.info == null && app.network == null
-                          ? 1
-                          : 2,
-                    ),
-                    child: Text(
-                      app.info == null && app.network == null
-                          ? 'Abrir rádio'
-                          : 'Abrir rede',
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          for (final room in rooms)
-            Card(
-              margin: const EdgeInsets.only(bottom: 9),
-              elevation: 0,
-              child: ListTile(
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 15,
-                  vertical: 4,
-                ),
-                leading: CircleAvatar(
-                  child: Icon(
-                    room.id == allRoom
-                        ? Icons.campaign_outlined
-                        : room.id.startsWith('g')
-                        ? Icons.group_outlined
-                        : Icons.person_outline,
-                  ),
-                ),
-                title: Text(
-                  room.name,
-                  style: const TextStyle(fontWeight: FontWeight.w600),
-                ),
-                subtitle: room.members.length > 1
-                    ? Text('${room.members.length} participantes destinatários')
-                    : null,
-                trailing: const Icon(Icons.chevron_right),
-                onTap: () => _chat(room),
-              ),
-            ),
-        ],
-      );
-    },
-  );
 }
 
 class _Heading extends StatelessWidget {
-  const _Heading(this.title, {this.action});
+  const _Heading(this.title);
   final String title;
-  final Widget? action;
 
   @override
   Widget build(BuildContext context) => Padding(
@@ -292,7 +238,6 @@ class _Heading extends StatelessWidget {
             ).textTheme.headlineMedium?.copyWith(fontWeight: FontWeight.w700),
           ),
         ),
-        ?action,
       ],
     ),
   );
@@ -420,13 +365,19 @@ class _RadioPageState extends State<_RadioPage> {
         const _Heading('Rádio'),
         if (radio == null)
           _Panel(
-            icon: Icons.bluetooth_searching,
-            title: 'Conectar por Bluetooth',
+            icon: app.savedDevice == null
+                ? Icons.bluetooth_searching
+                : Icons.cell_tower,
+            title: app.savedDevice == null
+                ? 'Vincular rádio'
+                : 'Conectar ao rádio',
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text(
-                  'Ligue o rádio e selecione-o na busca. Confirme o pareamento se o celular pedir.',
+                Text(
+                  app.savedDevice == null
+                      ? 'Ligue o rádio e busque pelo Bluetooth. Depois do primeiro vínculo, o Trama usa o Wi-Fi quando disponível.'
+                      : 'A reconexão prioriza o Wi-Fi local. Se o rádio estiver fora de alcance pela rede, o Trama tenta o Bluetooth.',
                 ),
                 const SizedBox(height: 14),
                 Wrap(
@@ -474,6 +425,25 @@ class _RadioPageState extends State<_RadioPage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                Row(
+                  children: [
+                    Icon(
+                      app.radio.listening ? Icons.bolt : Icons.schedule,
+                      size: 20,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        app.radio.usingWifi
+                            ? 'Wi-Fi · Conexão local protegida'
+                            : app.radio.listening
+                            ? 'Bluetooth · Avisos de mensagem'
+                            : 'Bluetooth · Sincronização periódica',
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
                 Text('Nó ${hex(radio.node).toUpperCase()}'),
                 Text(
                   'LoRa ${radio.radioReady ? 'inicializado' : 'indisponível'}',
@@ -523,6 +493,16 @@ class _RadioPageState extends State<_RadioPage> {
                   WifiLink.disconnected => 'Rede salva · Wi-Fi desconectado',
                   null => 'Consultando o estado do Wi-Fi',
                 }),
+                if (!app.radio.usingWifi &&
+                    app.wifiInfo?.link == WifiLink.connected)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Text(
+                      radio!.supportsEvents
+                          ? 'O celular ainda está usando Bluetooth. Verifique se os dois estão na mesma rede local e toque em Sincronizar para tentar o Wi-Fi agora.'
+                          : 'Atualize o firmware do rádio para trocar mensagens pelo Wi-Fi.',
+                    ),
+                  ),
                 const SizedBox(height: 10),
                 OutlinedButton.icon(
                   onPressed: app.busy
@@ -719,7 +699,7 @@ class _NetworkPage extends StatelessWidget {
                   const Padding(
                     padding: EdgeInsets.only(bottom: 14),
                     child: Text(
-                      'Conecte o rádio por Bluetooth para sincronizar a credencial.',
+                      'Conecte o rádio para sincronizar a credencial.',
                     ),
                   ),
                 Wrap(
@@ -812,7 +792,8 @@ class _NetworkPage extends StatelessWidget {
           ),
           for (final member in app.peers)
             ListTile(
-              leading: const CircleAvatar(child: Icon(Icons.person_outline)),
+              leading: _Avatar(privateRoom(member)),
+              onTap: () => _openPrivate(context, app, member),
               title: Text(member.name),
               subtitle: Text(
                 member.matches(network.roster.admin)
@@ -851,7 +832,7 @@ class _NetworkPage extends StatelessWidget {
                         ),
                       ],
                     )
-                  : null,
+                  : const Icon(Icons.chat_bubble_outline_rounded),
             ),
         ],
       ],
@@ -1076,6 +1057,8 @@ class _Chat extends StatefulWidget {
 
 class _ChatState extends State<_Chat> {
   final text = TextEditingController();
+  final scroll = ScrollController();
+  bool sending = false;
   late final Voice voice = Voice();
   Timer? _cutoff;
   bool _recording = false;
@@ -1135,215 +1118,445 @@ class _ChatState extends State<_Chat> {
   @override
   void dispose() {
     _cutoff?.cancel();
+    scroll.dispose();
     text.dispose();
     unawaited(voice.dispose());
     super.dispose();
   }
 
+  Future<void> _send() async {
+    if (sending) return;
+    final value = text.text.trim();
+    final audio = _draft;
+    if (audio == null && value.isEmpty) return;
+    setState(() {
+      sending = true;
+      _problem = null;
+    });
+    final sent = await app.send(
+      room,
+      audio == null ? PayloadKind.text : PayloadKind.audio,
+      bytes(audio ?? utf8.encode(value)),
+    );
+    if (!mounted) return;
+    setState(() {
+      sending = false;
+      if (sent == true) {
+        if (audio != null) {
+          _draft = null;
+        } else if (text.text.trim() == value) {
+          text.clear();
+        }
+      } else {
+        _problem = app.error ?? 'Não foi possível enviar. Tente novamente.';
+      }
+    });
+    if (sent == true && scroll.hasClients) {
+      scroll.animateTo(
+        0,
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOut,
+      );
+    }
+  }
+
+  Future<void> _participants() async {
+    final target = await _chooseParticipant(context, app, room: room);
+    if (mounted && target != null) {
+      Navigator.push(
+        context,
+        MaterialPageRoute<void>(builder: (_) => _Chat(app, target)),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: app,
-    builder: (context, _) => Scaffold(
-      appBar: AppBar(
-        title: Text(room.name),
-        actions: [
-          IconButton(
-            onPressed: app.busy || app.info == null ? null : app.synchronize,
-            tooltip: 'Sincronizar',
-            icon: const Icon(Icons.sync),
-          ),
-        ],
-      ),
-      body: SafeArea(
-        top: false,
-        child: Column(
-          children: [
-            if (app.error case final error?) _Alert(error),
-            if (_problem case final problem?) _Alert(problem),
-            if (app.busy) const LinearProgressIndicator(minHeight: 2),
-            Expanded(
-              child: FutureBuilder(
-                future: app.history(room.id),
-                builder: (context, snapshot) {
-                  if (snapshot.hasError) {
-                    return const Center(
-                      child: Text('O histórico está indisponível.'),
-                    );
-                  }
-                  final messages = snapshot.data ?? [];
-                  if (messages.isEmpty) {
-                    return const Center(child: Text('Ainda não há mensagens.'));
-                  }
-                  return ListView.builder(
-                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-                    reverse: true,
-                    itemCount: messages.length,
-                    itemBuilder: (context, index) => _bubble(messages[index]),
-                  );
-                },
-              ),
+    builder: (context, _) {
+      final c = Theme.of(context).colorScheme;
+      final private = isPrivate(room);
+      final count = recipientsFor(room, app.peers).length;
+      return Scaffold(
+        backgroundColor: c.brightness == Brightness.dark
+            ? const Color(0xff0a1519)
+            : const Color(0xffeaf0e9),
+        appBar: AppBar(
+          titleSpacing: 0,
+          title: InkWell(
+            onTap: private ? null : _participants,
+            child: Row(
+              children: [
+                _Avatar(room, radius: 20),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        room.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      Row(
+                        children: [
+                          if (private) ...[
+                            Icon(
+                              Icons.lock_outline_rounded,
+                              size: 13,
+                              color: c.onSurfaceVariant,
+                            ),
+                            const SizedBox(width: 3),
+                          ],
+                          Expanded(
+                            child: Text(
+                              private
+                                  ? 'Conversa privada'
+                                  : '${count + 1} participantes · Ver lista',
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: c.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 12, 12),
-              child: _draft != null
-                  ? Row(
-                      children: [
-                        const Expanded(child: Text('Áudio pronto para enviar')),
-                        IconButton(
-                          onPressed: () => setState(() => _draft = null),
-                          tooltip: 'Descartar áudio',
-                          icon: const Icon(Icons.close),
-                        ),
-                        IconButton.filled(
-                          onPressed: app.busy
-                              ? null
-                              : () async {
-                                  if (await app.send(
-                                            room,
-                                            PayloadKind.audio,
-                                            bytes(_draft!),
-                                          ) ==
-                                          true &&
-                                      mounted) {
-                                    setState(() => _draft = null);
-                                    if (app.info != null) {
-                                      unawaited(app.synchronize());
-                                    }
-                                  }
-                                },
-                          tooltip: 'Enviar áudio',
-                          icon: const Icon(Icons.send),
-                        ),
-                      ],
-                    )
-                  : Row(
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      children: [
-                        Expanded(
-                          child: _recording
-                              ? const Padding(
-                                  padding: EdgeInsets.all(12),
-                                  child: Text('Gravando · até 10 segundos'),
-                                )
-                              : TextField(
-                                  controller: text,
-                                  minLines: 1,
-                                  maxLines: 4,
-                                  textCapitalization:
-                                      TextCapitalization.sentences,
-                                  decoration: const InputDecoration(
-                                    hintText: 'Mensagem',
-                                    isDense: true,
-                                  ),
-                                ),
-                        ),
-                        IconButton(
-                          onPressed: _micBusy ? null : _record,
-                          tooltip: _recording
-                              ? 'Encerrar gravação'
-                              : 'Gravar áudio',
-                          icon: Icon(
-                            _recording
-                                ? Icons.stop_circle_outlined
-                                : Icons.mic_none,
-                          ),
-                        ),
-                        if (!_recording)
-                          IconButton.filled(
-                            onPressed: app.busy
-                                ? null
-                                : () async {
-                                    final value = text.text.trim();
-                                    if (value.isEmpty) return;
-                                    if (await app.send(
-                                          room,
-                                          PayloadKind.text,
-                                          bytes(utf8.encode(value)),
-                                        ) ==
-                                        true) {
-                                      if (mounted &&
-                                          text.text.trim() == value) {
-                                        text.clear();
-                                      }
-                                      if (app.info != null) {
-                                        unawaited(app.synchronize());
-                                      }
-                                    }
-                                  },
-                            tooltip: 'Enviar mensagem',
-                            icon: const Icon(Icons.send),
-                          ),
-                      ],
-                    ),
+          ),
+          actions: [
+            if (!private)
+              IconButton(
+                tooltip: 'Conversar em particular',
+                onPressed: _participants,
+                icon: const Icon(Icons.person_outline_rounded),
+              ),
+            IconButton(
+              tooltip: 'Sincronizar',
+              onPressed: app.info == null ? null : app.synchronize,
+              icon: const Icon(Icons.sync_rounded),
             ),
           ],
         ),
-      ),
+        body: SafeArea(
+          top: false,
+          child: Column(
+            children: [
+              if (_problem ?? app.error case final warning?) _Alert(warning),
+              if (app.info == null)
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  color: c.surfaceContainerHigh,
+                  child: const Text(
+                    'Sem rádio. As mensagens ficam na fila até reconectar.',
+                    textAlign: TextAlign.center,
+                  ),
+                ),
+              Expanded(
+                child: FutureBuilder(
+                  future: app.history(room.id),
+                  builder: (context, snapshot) {
+                    if (snapshot.hasError) {
+                      return const Center(
+                        child: Text('O histórico está indisponível.'),
+                      );
+                    }
+                    final messages = snapshot.data ?? <ChatMessage>[];
+                    if (messages.isEmpty) {
+                      return Center(
+                        child: Container(
+                          margin: const EdgeInsets.symmetric(horizontal: 36),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 18,
+                            vertical: 14,
+                          ),
+                          decoration: BoxDecoration(
+                            color: c.surface,
+                            borderRadius: BorderRadius.circular(18),
+                          ),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                private
+                                    ? Icons.lock_outline_rounded
+                                    : Icons.forum_outlined,
+                                color: c.primary,
+                              ),
+                              const SizedBox(height: 8),
+                              Text(
+                                private
+                                    ? 'Somente você e ${room.name} podem ler as mensagens desta conversa.'
+                                    : 'Envie uma mensagem ao grupo. Para conversar em particular, toque no nome de alguém.',
+                                textAlign: TextAlign.center,
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    }
+                    if (snapshot.connectionState == ConnectionState.done) {
+                      WidgetsBinding.instance.addPostFrameCallback((_) {
+                        if (mounted &&
+                            ModalRoute.of(context)?.isCurrent == true &&
+                            (!scroll.hasClients || scroll.offset < 80)) {
+                          unawaited(
+                            app.markRead(room.id, [
+                              for (final m in messages) m.id,
+                            ]),
+                          );
+                        }
+                      });
+                    }
+                    return NotificationListener<ScrollEndNotification>(
+                      onNotification: (notice) {
+                        if (notice.metrics.pixels < 80) {
+                          unawaited(
+                            app.markRead(room.id, [
+                              for (final m in messages) m.id,
+                            ]),
+                          );
+                        }
+                        return false;
+                      },
+                      child: ListView.builder(
+                        controller: scroll,
+                        reverse: true,
+                        padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
+                        itemCount: messages.length,
+                        itemBuilder: (context, index) {
+                          final message = messages[index];
+                          final first =
+                              index + 1 == messages.length ||
+                              !DateUtils.isSameDay(
+                                messages[index + 1].time,
+                                message.time,
+                              );
+                          return Column(
+                            children: [
+                              if (first)
+                                Container(
+                                  margin: const EdgeInsets.symmetric(
+                                    vertical: 12,
+                                  ),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: c.surface,
+                                    borderRadius: BorderRadius.circular(14),
+                                  ),
+                                  child: Text(
+                                    _day(message.time),
+                                    style: Theme.of(
+                                      context,
+                                    ).textTheme.labelMedium,
+                                  ),
+                                ),
+                              _bubble(message),
+                            ],
+                          );
+                        },
+                      ),
+                    );
+                  },
+                ),
+              ),
+              if (count == 0)
+                const _Alert('Esta conversa não tem destinatários ativos.')
+              else
+                _composer(c),
+            ],
+          ),
+        ),
+      );
+    },
+  );
+
+  Widget _composer(ColorScheme c) => Padding(
+    padding: const EdgeInsets.fromLTRB(8, 4, 8, 8),
+    child: ValueListenableBuilder(
+      valueListenable: text,
+      builder: (context, value, _) {
+        final audio = _draft != null;
+        final hasMessage = audio || value.text.trim().isNotEmpty;
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: [
+            Expanded(
+              child: Material(
+                color: c.surface,
+                borderRadius: BorderRadius.circular(26),
+                child: audio
+                    ? Row(
+                        children: [
+                          IconButton(
+                            onPressed: sending
+                                ? null
+                                : () => setState(() => _draft = null),
+                            tooltip: 'Descartar áudio',
+                            icon: const Icon(Icons.delete_outline),
+                          ),
+                          const Expanded(
+                            child: Text('Áudio pronto para enviar'),
+                          ),
+                        ],
+                      )
+                    : _recording
+                    ? const Padding(
+                        padding: EdgeInsets.all(15),
+                        child: Text('Gravando · até 10 segundos'),
+                      )
+                    : TextField(
+                        controller: text,
+                        minLines: 1,
+                        maxLines: 5,
+                        textCapitalization: TextCapitalization.sentences,
+                        decoration: const InputDecoration(
+                          filled: false,
+                          border: InputBorder.none,
+                          hintText: 'Mensagem',
+                          contentPadding: EdgeInsets.symmetric(
+                            horizontal: 19,
+                            vertical: 13,
+                          ),
+                        ),
+                      ),
+              ),
+            ),
+            const SizedBox(width: 7),
+            IconButton.filled(
+              style: IconButton.styleFrom(
+                minimumSize: const Size.square(50),
+                backgroundColor: _recording ? c.error : c.primary,
+              ),
+              onPressed: sending || _micBusy
+                  ? null
+                  : hasMessage
+                  ? _send
+                  : _record,
+              tooltip: _recording
+                  ? 'Encerrar gravação'
+                  : audio
+                  ? 'Enviar áudio'
+                  : hasMessage
+                  ? 'Enviar mensagem'
+                  : 'Gravar áudio',
+              icon: sending
+                  ? const SizedBox.square(
+                      dimension: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : Icon(
+                      _recording
+                          ? Icons.stop_rounded
+                          : hasMessage
+                          ? Icons.send_rounded
+                          : Icons.mic_rounded,
+                    ),
+            ),
+          ],
+        );
+      },
     ),
   );
 
   Widget _bubble(ChatMessage message) {
     final own = message.origin == app.self?.id;
-    final colors = Theme.of(context).colorScheme;
-    final total = message.waiting + message.onRadio + message.delivered;
-    final status = total == 0
-        ? 'Sem destino ativo'
-        : total > 1
-        ? '${message.delivered}/$total entregues'
-        : message.delivered == 1
-        ? 'Entregue'
-        : message.onRadio == 1
-        ? 'No rádio'
-        : 'Na fila';
-    final time = MaterialLocalizations.of(context).formatTimeOfDay(
-      TimeOfDay.fromDateTime(message.time),
-      alwaysUse24HourFormat: true,
-    );
-    final name =
-        app.peers
-            .where((member) => member.id == message.origin)
-            .firstOrNull
-            ?.name ??
-        'Participante';
+    final c = Theme.of(context).colorScheme;
+    final sender = app.peers.where((m) => m.id == message.origin).firstOrNull;
+    const corner = Radius.circular(16);
+    const tip = Radius.circular(4);
     return Align(
       alignment: own ? Alignment.centerRight : Alignment.centerLeft,
       child: Container(
         constraints: BoxConstraints(
-          maxWidth: (MediaQuery.sizeOf(context).width * .82).clamp(0, 580),
+          maxWidth: (MediaQuery.sizeOf(context).width * .81).clamp(0, 580),
         ),
-        margin: const EdgeInsets.symmetric(vertical: 4),
-        padding: const EdgeInsets.fromLTRB(13, 8, 13, 8),
+        margin: const EdgeInsets.symmetric(vertical: 3),
+        padding: const EdgeInsets.fromLTRB(12, 7, 12, 5),
         decoration: BoxDecoration(
-          color: own ? colors.primaryContainer : colors.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(15),
+          color: own ? c.secondaryContainer : c.surface,
+          borderRadius: BorderRadius.only(
+            topLeft: own ? corner : tip,
+            topRight: own ? tip : corner,
+            bottomLeft: corner,
+            bottomRight: corner,
+          ),
+          boxShadow: const [
+            BoxShadow(
+              color: Color(0x14000000),
+              offset: Offset(0, 1),
+              blurRadius: 1.5,
+            ),
+          ],
         ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (!own && room.id != message.origin)
-              Text(
-                name,
-                style: TextStyle(
-                  color: colors.primary,
-                  fontWeight: FontWeight.w700,
+            if (!own && !isPrivate(room))
+              Semantics(
+                button: true,
+                label: 'Conversar em particular',
+                child: GestureDetector(
+                  onTap: sender == null
+                      ? null
+                      : () => _openPrivate(context, app, sender),
+                  child: Padding(
+                    padding: const EdgeInsets.only(
+                      top: 3,
+                      bottom: 6,
+                      right: 16,
+                    ),
+                    child: Text(
+                      sender?.name ?? 'Ex-participante',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w700,
+                        color: c.primary,
+                      ),
+                    ),
+                  ),
                 ),
               ),
             if (message.kind == PayloadKind.text)
-              SelectableText(utf8.decode(message.body))
+              SelectableText(
+                utf8.decode(message.body),
+                style: const TextStyle(fontSize: 16, height: 1.3),
+              )
             else
               TextButton.icon(
                 onPressed: _recording ? null : () => _play(message),
                 icon: Icon(
-                  _playing == message.id ? Icons.stop : Icons.play_arrow,
+                  _playing == message.id
+                      ? Icons.stop_circle
+                      : Icons.play_circle_fill,
+                  size: 30,
                 ),
                 label: Text(
                   _playing == message.id ? 'Parar áudio' : 'Ouvir áudio',
                 ),
               ),
-            Text(
-              own ? '$time · $status' : time,
-              style: Theme.of(context).textTheme.labelSmall,
+            const SizedBox(height: 3),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  _clock(message.time),
+                  style: TextStyle(color: c.onSurfaceVariant, fontSize: 11),
+                ),
+                if (own) ...[const SizedBox(width: 5), _Delivery(message)],
+              ],
             ),
           ],
         ),

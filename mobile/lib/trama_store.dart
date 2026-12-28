@@ -65,11 +65,18 @@ final class TramaStore {
     final settings = await _keys.read(key: 'profile-v1');
     final db = await openDatabase(
       '${await getDatabasesPath()}/trama-v1.sqlite',
-      version: 1,
+      version: 2,
+      onUpgrade: (db, from, _) async {
+        if (from < 2) {
+          await db.execute(
+            'ALTER TABLE messages ADD COLUMN unread INTEGER NOT NULL DEFAULT 0',
+          );
+        }
+      },
       onCreate: (db, _) async {
         await db.execute(
           'CREATE TABLE messages (id TEXT PRIMARY KEY, room TEXT NOT NULL, '
-          'created INTEGER NOT NULL, data BLOB NOT NULL)',
+          'created INTEGER NOT NULL, data BLOB NOT NULL, unread INTEGER NOT NULL DEFAULT 0)',
         );
         await db.execute(
           'CREATE INDEX messages_room ON messages(room, created)',

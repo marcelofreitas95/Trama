@@ -12,6 +12,10 @@ definitions:
         if ! brew list --versions libsodium >/dev/null; then
           brew install libsodium
         fi
+        if ! brew list --versions openssl@3 >/dev/null; then
+          brew install openssl@3
+        fi
+        export PATH="$(brew --prefix openssl@3)/bin:$PATH"
         TRAMA_LIBSODIUM="$(brew --prefix libsodium)/lib/libsodium.dylib" flutter test
 
 workflows:
