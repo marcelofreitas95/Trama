@@ -426,7 +426,7 @@ class _RadioPageState extends State<_RadioPage> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 const Text(
-                  'No primeiro pareamento, segure o botão do GPIO5 por um segundo. Informe o PIN exibido no monitor serial USB quando o sistema pedir.',
+                  'Ligue o rádio e selecione-o na busca. Confirme o pareamento se o celular pedir.',
                 ),
                 const SizedBox(height: 14),
                 Wrap(
@@ -490,7 +490,6 @@ class _RadioPageState extends State<_RadioPage> {
                 Text(
                   'Credencial no rádio · ${radio.epoch == 0 ? 'pendente' : 'época ${radio.epoch}'}',
                 ),
-                if (radio.provisionOpen) const Text('Janela física aberta'),
                 const SizedBox(height: 14),
                 Wrap(
                   spacing: 10,
@@ -668,7 +667,7 @@ class _NetworkPage extends StatelessWidget {
                   const Padding(
                     padding: EdgeInsets.only(bottom: 14),
                     child: Text(
-                      'Para aplicar a credencial, conecte o rádio, segure o botão GPIO5 por um segundo e sincronize.',
+                      'Conecte o rádio por Bluetooth para sincronizar a credencial.',
                     ),
                   ),
                 if (app.administrator)

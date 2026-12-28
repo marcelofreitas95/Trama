@@ -26,7 +26,7 @@ final class RadioInfo {
   bool get radioReady => flags & 2 != 0;
   bool get txEnabled => flags & 4 != 0;
   bool get storageReady => flags & 8 != 0;
-  bool get provisionOpen => flags & 16 != 0;
+  bool get canProvision => flags & 16 != 0;
   bool get supportsWifi => flags & 32 != 0;
 }
 
@@ -119,7 +119,7 @@ final class TramaRadio {
               if (!connected.isCompleted) {
                 connected.completeError(
                   const RadioException(
-                    'Rádio indisponível. Abra a janela pelo botão GPIO5.',
+                    'Rádio indisponível. Confira se ele está ligado e livre para parear.',
                   ),
                 );
               } else {
@@ -193,7 +193,7 @@ final class TramaRadio {
         'Fila do rádio cheia ou armazenamento indisponível.',
       ),
       5 => throw const RadioException(
-        'Segure o botão GPIO5 por um segundo e tente novamente.',
+        'O rádio recusou a configuração. Confira a versão do firmware e a credencial da rede.',
       ),
       6 => throw const RadioException('Aguarde a operação de Wi-Fi do rádio.'),
       _ => throw const RadioException(

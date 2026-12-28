@@ -448,9 +448,9 @@ final class TramaController extends ChangeNotifier {
     }
     if (!synced || status.epoch != net.epoch) {
       synced = false;
-      if (net.epoch != status.epoch && !status.provisionOpen) {
+      if (net.epoch != status.epoch && !status.canProvision) {
         throw const RadioException(
-          'Abra a janela pelo botão GPIO5 e toque em sincronizar.',
+          'Atualize o firmware do rádio para sincronizar a credencial pelo Bluetooth.',
         );
       }
       await radio.configure(net);

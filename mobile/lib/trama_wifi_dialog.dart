@@ -103,10 +103,6 @@ class _WifiDialogState extends State<WifiDialog> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text(
-                'Segure o botão GPIO5 por um segundo para abrir a janela de 90 segundos.',
-              ),
-              const SizedBox(height: 8),
               OutlinedButton.icon(
                 onPressed: working ? null : _scan,
                 icon: const Icon(Icons.wifi_find),
