@@ -357,15 +357,17 @@ final class TramaCrypto {
     Member me,
     Identity identity,
     Uint8List challenge,
-    String expectedAdmin,
-    DateTime now,
-  ) => _openCredential(
+    String? expectedAdmin,
+    DateTime now, {
+    Uint8List? trustedAdmin,
+  }) => _openCredential(
     code,
     me,
     identity,
     now,
     challenge: challenge,
     expectedAdmin: expectedAdmin,
+    trustedAdmin: trustedAdmin,
   );
 
   Network openRekey(
@@ -383,6 +385,7 @@ final class TramaCrypto {
     DateTime now, {
     Uint8List? challenge,
     String? expectedAdmin,
+    Uint8List? trustedAdmin,
     Network? current,
   }) {
     final purpose = current == null ? _invitePrefix : _rekeyPrefix;
@@ -406,9 +409,10 @@ final class TramaCrypto {
     final roster = readRoster(
       id,
       reader.rest,
-      trustedAdmin: current?.roster.admin.signing,
+      trustedAdmin: current?.roster.admin.signing ?? trustedAdmin,
     );
     if (epoch < 1 ||
+        (current == null && expectedAdmin == null && trustedAdmin == null) ||
         (current != null &&
             (!same(id, current.id) ||
                 epoch <= current.epoch ||

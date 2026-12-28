@@ -28,6 +28,8 @@
 	<true/>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>O Trama usa Bluetooth para sincronizar mensagens com seu rádio.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>O Trama usa o Wi-Fi local para aceitar convites de rede por QR Code.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>O Trama usa a câmera para ler QR Codes de convite.</string>
 	<key>NSMicrophoneUsageDescription</key>

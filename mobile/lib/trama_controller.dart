@@ -6,6 +6,7 @@ import 'package:sodium_libs/sodium_libs.dart';
 import 'package:sqflite/sqflite.dart';
 
 import 'trama_crypto.dart';
+import 'trama_invite.dart';
 import 'trama_radio.dart';
 import 'trama_store.dart';
 import 'trama_voice.dart';
@@ -33,6 +34,7 @@ final class TramaController extends ChangeNotifier {
     radio.disconnected = () {
       info = null;
       wifiInfo = null;
+      synced = false;
       notifyListeners();
     };
     _timer = Timer.periodic(const Duration(seconds: 4), (_) {
@@ -45,21 +47,28 @@ final class TramaController extends ChangeNotifier {
   late final Timer _timer;
   TramaCrypto get crypto => store.crypto;
   Member? get self => store.self;
-  Network? get network => store.network;
+  Map<String, dynamic>? get _networkChange =>
+      store.profile['networkChange'] as Map<String, dynamic>?;
+  bool get changingNetwork => _networkChange != null;
+  Network? get network => changingNetwork ? null : store.network;
   bool get administrator =>
       self != null && network != null && self!.matches(network!.roster.admin);
   List<Member> get peers =>
       network?.roster.members.where((m) => m.id != self?.id).toList() ?? [];
   RadioInfo? info;
   WifiInfo? wifiInfo;
-  bool busy = false;
+  Completer<void>? _operation;
+  bool get busy => _operation != null;
   bool synced = false;
   String? error;
   String? get savedDevice => store.profile['device'] as String?;
 
-  Future<T?> _run<T>(Future<T> Function() action) async {
+  Future<T?> _run<T>(Future<T> Function() action, {bool wait = false}) async {
+    while (wait && _operation != null) {
+      await _operation!.future;
+    }
     if (busy) return null;
-    busy = true;
+    final operation = _operation = Completer<void>();
     error = null;
     notifyListeners();
     try {
@@ -73,7 +82,8 @@ final class TramaController extends ChangeNotifier {
     } catch (_) {
       error = 'A operação falhou. Confira a conexão e tente novamente.';
     } finally {
-      busy = false;
+      _operation = null;
+      operation.complete();
       notifyListeners();
     }
     return null;
@@ -91,7 +101,7 @@ final class TramaController extends ChangeNotifier {
     }
     await store.save({'device': device, 'node': encode64(found.node)});
     info = found;
-    if (network != null) {
+    if (network != null || changingNetwork) {
       await _sync();
     } else {
       await _refreshWifi(found);
@@ -129,16 +139,16 @@ final class TramaController extends ChangeNotifier {
     if (current == null) {
       throw const RadioException('Conecte o rádio primeiro.');
     }
-    if (network != null) return;
+    if (network != null || changingNetwork) return;
     final me = store.identity.member(current.node, name.trim());
     me.encode();
     if (self?.name != me.name) {
       await store.save({'name': me.name, 'challenge': null});
     }
-  });
+  }, wait: true);
 
   Future<void> createNetwork() async => _run(() async {
-    if (network != null) return;
+    if (network != null || changingNetwork) return;
     final me = self;
     if (me == null) throw const FormatException('Defina seu nome primeiro.');
     if (info?.epoch != 0) {
@@ -149,7 +159,103 @@ final class TramaController extends ChangeNotifier {
     final created = crypto.createNetwork(me, store.identity);
     await store.save(store.networkSettings(created));
     await _sync();
+  }, wait: true);
+
+  Future<InviteSession?> offerInvite() => _run(() async {
+    final net = network;
+    if (net == null || !administrator) {
+      throw const FormatException(
+        'O administrador pode convidar participantes.',
+      );
+    }
+    return InviteSession.open(crypto, store.identity, net, (request) async {
+      if (busy) return null;
+      final code = await _run(() async {
+        final current = network;
+        if (current == null ||
+            !administrator ||
+            !same(net.credentials, current.credentials)) {
+          throw const FormatException('A rede mudou. Abra um novo convite.');
+        }
+        return _issueInvite(current, request);
+      });
+      if (code == null) throw const FormatException('Convite recusado.');
+      return code;
+    });
   });
+
+  Future<void> joinInvite(String code) async => _run(() async {
+    final me = self;
+    final radioStatus = info;
+    if (me == null || radioStatus == null) {
+      throw const RadioException('Conecte o rádio e defina seu nome.');
+    }
+    if (changingNetwork) {
+      throw const RadioException(
+        'Sincronize o rádio para concluir a troca de rede.',
+      );
+    }
+    final offer = InviteOffer.read(code, DateTime.now());
+    final current = network;
+    if (current != null && same(current.id, offer.networkId)) {
+      throw const FormatException('Este celular já está nessa rede.');
+    }
+    final replace = current != null || radioStatus.epoch != 0;
+    if (replace) _checkNetworkReset();
+    final updated = await offer.join(crypto, me, store.identity);
+    if (replace) {
+      await store.save({'networkChange': store.networkSettings(updated)});
+    } else {
+      await store.save({...store.networkSettings(updated), 'challenge': null});
+    }
+    await _sync();
+  }, wait: true);
+
+  Future<void> leaveNetwork() async => _run(() async {
+    _checkNetworkReset();
+    await store.save({'networkChange': <String, dynamic>{}});
+    await _sync();
+  }, wait: true);
+
+  void _checkNetworkReset() {
+    final current = info;
+    if (current == null) {
+      throw const RadioException('Conecte o rádio para alterar a rede.');
+    }
+    if (!current.storageReady) {
+      throw const RadioException('O armazenamento do rádio está indisponível.');
+    }
+    if (current.epoch != 0 && !current.canClearNetwork) {
+      throw const RadioException(
+        'Atualize o firmware do rádio para apagar a credencial antiga.',
+      );
+    }
+  }
+
+  Future<RadioInfo> _completeNetworkChange(RadioInfo status) async {
+    final replacement = _networkChange!;
+    _checkNetworkReset();
+    synced = false;
+    if (status.epoch != 0) {
+      await radio.clearNetwork();
+      status = await radio.info();
+      info = status;
+      if (status.epoch != 0) {
+        throw const RadioException('A credencial antiga ainda está no rádio.');
+      }
+    }
+    await store.clearNetworkData();
+    await store.save({
+      'network': null,
+      'roster': null,
+      'radioEpoch': null,
+      'announced': null,
+      'challenge': null,
+      'networkChange': null,
+      ...replacement,
+    });
+    return status;
+  }
 
   Future<String?> requestCode() => _run(() async {
     final me = self;
@@ -175,6 +281,10 @@ final class TramaController extends ChangeNotifier {
       );
     }
     final request = crypto.readRequest(code, DateTime.now());
+    return _issueInvite(net, request);
+  });
+
+  Future<String> _issueInvite(Network net, JoinRequest request) async {
     final registered = net.roster.members.any(request.member.matches);
     if (request.member.matches(self!)) {
       throw const FormatException('Use o pedido de outro participante.');
@@ -189,9 +299,9 @@ final class TramaController extends ChangeNotifier {
           );
     final updated = Network(net.id, net.epoch, net.linkKey, roster);
     final invite = crypto.makeInvite(updated, request, store.identity);
-    await store.save(store.networkSettings(updated));
+    if (!registered) await store.save(store.networkSettings(updated));
     return invite;
-  });
+  }
 
   Future<void> acceptInvite(String code, String adminCode) async => _run(
     () async {
@@ -441,14 +551,17 @@ final class TramaController extends ChangeNotifier {
     final status = await radio.info();
     info = status;
     await _refreshWifi(status);
+    final configured = changingNetwork
+        ? await _completeNetworkChange(status)
+        : status;
     final net = network;
     if (net == null) return;
-    if (!status.storageReady) {
+    if (!configured.storageReady) {
       throw const RadioException('Inicialize o LittleFS do rádio.');
     }
-    if (!synced || status.epoch != net.epoch) {
+    if (!synced || configured.epoch != net.epoch) {
       synced = false;
-      if (net.epoch != status.epoch && !status.canProvision) {
+      if (net.epoch != configured.epoch && !configured.canProvision) {
         throw const RadioException(
           'Atualize o firmware do rádio para sincronizar a credencial pelo Bluetooth.',
         );
@@ -498,7 +611,7 @@ final class TramaController extends ChangeNotifier {
     }
     await _processPending();
     await _queueRoster();
-    var slots = 24 - status.outbox;
+    var slots = 24 - configured.outbox;
     final uploads = await store.db.query(
       'outbox',
       where: 'uploaded=0',

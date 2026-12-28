@@ -551,15 +551,68 @@ class _NetworkPage extends StatelessWidget {
   const _NetworkPage(this.app);
   final TramaController app;
 
+  Future<bool> _ensureName(BuildContext context) async {
+    if (app.self != null) return true;
+    final name = await _ask(context, 'Nome na rede', 'Seu nome');
+    if (name == null || !context.mounted) return false;
+    await app.name(name);
+    return app.self != null;
+  }
+
+  Future<void> _join(BuildContext context) async {
+    if (!await _ensureName(context) || !context.mounted) return;
+    if (app.network != null || (app.info?.epoch ?? 0) != 0) {
+      final confirmed = await _confirm(
+        context,
+        'Trocar de rede?',
+        'A entrada na nova rede apaga as conversas locais e a fila de mensagens do seu rádio.',
+      );
+      if (!confirmed || !context.mounted) return;
+    }
+    final code = await _scanQr(context, 'Escanear QR de convite');
+    if (code != null) await app.joinInvite(code);
+  }
+
+  Future<void> _offer(BuildContext context) async {
+    final session = await app.offerInvite();
+    if (session == null) return;
+    try {
+      if (!context.mounted) return;
+      await _showQr(
+        context,
+        'QR de convite',
+        session.offer.code,
+        footer:
+            'No outro celular, abra Rede → Escanear QR. Mantenha esta tela aberta e os dois celulares no mesmo Wi-Fi.',
+      );
+    } finally {
+      await session.close();
+    }
+  }
+
+  Future<void> _leave(BuildContext context) async {
+    final confirmed = await _confirm(
+      context,
+      'Apagar a rede deste celular?',
+      'Isso apaga as conversas locais e a credencial e a fila de mensagens do seu rádio.',
+    );
+    if (confirmed && context.mounted) await app.leaveNetwork();
+  }
+
   @override
   Widget build(BuildContext context) {
     final network = app.network;
     final me = app.self;
+    final canJoin = !app.busy && app.info != null;
     return ListView(
       padding: const EdgeInsets.all(20),
       children: [
         const _Heading('Rede'),
-        if (network == null)
+        if (app.changingNetwork)
+          const _Alert(
+            'Reconecte ou sincronize o rádio para concluir a alteração.',
+          )
+        else if (network == null)
           _Panel(
             icon: Icons.key_outlined,
             title: me == null ? 'Sua identidade' : me.name,
@@ -567,75 +620,83 @@ class _NetworkPage extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  me == null
+                  app.info == null
                       ? 'Conecte o rádio e escolha o nome que aparecerá para os participantes.'
-                      : 'Para entrar em uma rede, mostre seu pedido ao administrador e escaneie o convite que ele gerar.',
+                      : 'Crie uma rede ou escaneie o QR de convite de outra pessoa.',
                 ),
                 const SizedBox(height: 14),
                 Wrap(
                   spacing: 8,
                   runSpacing: 8,
                   children: [
-                    OutlinedButton(
-                      onPressed: app.busy || app.info == null
+                    FilledButton(
+                      onPressed: !canJoin
                           ? null
                           : () async {
-                              final value = await _ask(
-                                context,
-                                'Nome na rede',
-                                'Seu nome',
-                                initial: me?.name,
-                              );
-                              if (value != null) await app.name(value);
+                              if (await _ensureName(context)) {
+                                await app.createNetwork();
+                              }
                             },
-                      child: Text(me == null ? 'Definir nome' : 'Editar nome'),
+                      child: const Text('Criar rede'),
                     ),
-                    if (me != null) ...[
-                      FilledButton(
-                        onPressed: app.busy || app.info == null
-                            ? null
-                            : app.createNetwork,
-                        child: const Text('Criar rede'),
+                    OutlinedButton.icon(
+                      onPressed: canJoin ? () => _join(context) : null,
+                      icon: const Icon(Icons.qr_code_scanner),
+                      label: const Text('Escanear QR'),
+                    ),
+                    if ((app.info?.epoch ?? 0) != 0)
+                      TextButton(
+                        onPressed: canJoin ? () => _leave(context) : null,
+                        child: const Text('Apagar rede do rádio'),
                       ),
-                      OutlinedButton(
-                        onPressed: app.busy
-                            ? null
-                            : () async {
-                                final code = await app.requestCode();
-                                if (code != null && context.mounted) {
-                                  await _showQr(
-                                    context,
-                                    'Pedido de entrada',
-                                    code,
-                                  );
-                                }
-                              },
-                        child: const Text('Mostrar pedido'),
-                      ),
-                      OutlinedButton(
-                        onPressed:
-                            app.busy || app.store.profile['challenge'] == null
-                            ? null
-                            : () async {
-                                final fingerprint = await _ask(
+                  ],
+                ),
+                ExpansionTile(
+                  tilePadding: EdgeInsets.zero,
+                  title: const Text('Convite de versão anterior'),
+                  children: [
+                    OutlinedButton(
+                      onPressed: !canJoin
+                          ? null
+                          : () async {
+                              if (!await _ensureName(context) ||
+                                  !context.mounted) {
+                                return;
+                              }
+                              final code = await app.requestCode();
+                              if (code != null && context.mounted) {
+                                await _showQr(
                                   context,
-                                  'Confirmar administrador',
-                                  'Código de 16 caracteres',
+                                  'Pedido de entrada',
+                                  code,
                                 );
-                                if (fingerprint == null || !context.mounted) {
-                                  return;
-                                }
-                                final code = await _scanQr(
-                                  context,
-                                  'Escanear convite',
-                                );
-                                if (code != null) {
-                                  await app.acceptInvite(code, fingerprint);
-                                }
-                              },
-                        child: const Text('Receber convite'),
-                      ),
-                    ],
+                              }
+                            },
+                      child: const Text('Mostrar pedido'),
+                    ),
+                    OutlinedButton(
+                      onPressed:
+                          app.busy || app.store.profile['challenge'] == null
+                          ? null
+                          : () async {
+                              final fingerprint = await _ask(
+                                context,
+                                'Confirmar administrador',
+                                'Código de 16 caracteres',
+                              );
+                              if (fingerprint == null || !context.mounted) {
+                                return;
+                              }
+                              final code = await _scanQr(
+                                context,
+                                'Escanear convite',
+                              );
+                              if (code != null) {
+                                await app.acceptInvite(code, fingerprint);
+                              }
+                            },
+                      child: const Text('Receber convite'),
+                    ),
                   ],
                 ),
               ],
@@ -644,24 +705,15 @@ class _NetworkPage extends StatelessWidget {
         if (network != null) ...[
           _Panel(
             icon: Icons.verified_user_outlined,
-            title: me!.name,
+            title: 'Rede de ${network.roster.admin.name}',
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
+                  '${hex(network.id).substring(0, 8).toUpperCase()} · '
                   '${network.roster.members.length} de 8 participantes · época ${network.epoch}',
                 ),
-                if (app.administrator) ...[
-                  const SizedBox(height: 8),
-                  const Text('Código do administrador'),
-                  SelectableText(
-                    app.crypto.adminCode(network.roster.admin),
-                    style: const TextStyle(
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: 1.4,
-                    ),
-                  ),
-                ],
+                Text('Seu nome: ${me!.name}'),
                 const SizedBox(height: 14),
                 if (!app.synced)
                   const Padding(
@@ -670,61 +722,90 @@ class _NetworkPage extends StatelessWidget {
                       'Conecte o rádio por Bluetooth para sincronizar a credencial.',
                     ),
                   ),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    if (app.administrator)
+                      FilledButton.icon(
+                        onPressed: app.busy ? null : () => _offer(context),
+                        icon: const Icon(Icons.qr_code),
+                        label: const Text('Mostrar QR de convite'),
+                      )
+                    else
+                      FilledButton.tonalIcon(
+                        onPressed: app.busy
+                            ? null
+                            : () async {
+                                final code = await _scanQr(
+                                  context,
+                                  'Escanear nova credencial',
+                                );
+                                if (code != null) await app.acceptRekey(code);
+                              },
+                        icon: const Icon(Icons.key),
+                        label: const Text('Atualizar chave da rede'),
+                      ),
+                    OutlinedButton.icon(
+                      onPressed: canJoin ? () => _join(context) : null,
+                      icon: const Icon(Icons.qr_code_scanner),
+                      label: const Text('Escanear QR'),
+                    ),
+                    TextButton(
+                      onPressed: canJoin ? () => _leave(context) : null,
+                      child: Text(
+                        app.administrator ? 'Excluir rede' : 'Sair da rede',
+                      ),
+                    ),
+                  ],
+                ),
                 if (app.administrator)
-                  FilledButton.icon(
-                    onPressed: app.busy
-                        ? null
-                        : () async {
-                            final request = await _scanQr(
-                              context,
-                              'Escanear pedido',
-                            );
-                            if (request == null || !context.mounted) return;
-                            final scanned = app.crypto.readRequest;
-                            String? name;
-                            try {
-                              name = scanned(
-                                request,
-                                DateTime.now(),
-                              ).member.name;
-                            } catch (_) {
-                              await app.invite(request);
-                              return;
-                            }
-                            if (!context.mounted) return;
-                            final confirmed = await _confirm(
-                              context,
-                              'Convidar $name?',
-                              'Esse participante poderá usar a malha.',
-                            );
-                            if (!confirmed || !context.mounted) return;
-                            final invite = await app.invite(request);
-                            if (invite != null && context.mounted) {
-                              await _showQr(
-                                context,
-                                'Convite para $name',
-                                invite,
-                                footer:
-                                    'Código do administrador ${app.crypto.adminCode(network.roster.admin)}',
-                              );
-                            }
-                          },
-                    icon: const Icon(Icons.person_add_alt_outlined),
-                    label: const Text('Convidar participante'),
-                  )
-                else
-                  FilledButton.tonalIcon(
-                    onPressed: app.busy
-                        ? null
-                        : () async {
-                            final code = await _scanQr(
-                              context,
-                              'Escanear nova credencial',
-                            );
-                            if (code != null) await app.acceptRekey(code);
-                          },
-                    icon: const Icon(Icons.qr_code_scanner),
-                    label: const Text('Atualizar chave da rede'),
+                  ExpansionTile(
+                    tilePadding: EdgeInsets.zero,
+                    title: const Text('Convite de versão anterior'),
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: app.busy
+                            ? null
+                            : () async {
+                                final request = await _scanQr(
+                                  context,
+                                  'Escanear pedido',
+                                );
+                                if (request == null || !context.mounted) return;
+                                final scanned = app.crypto.readRequest;
+                                String? name;
+                                try {
+                                  name = scanned(
+                                    request,
+                                    DateTime.now(),
+                                  ).member.name;
+                                } catch (_) {
+                                  await app.invite(request);
+                                  return;
+                                }
+                                if (!context.mounted) return;
+                                final confirmed = await _confirm(
+                                  context,
+                                  'Convidar $name?',
+                                  'Esse participante poderá usar a malha.',
+                                );
+                                if (!confirmed || !context.mounted) return;
+                                final invite = await app.invite(request);
+                                if (invite != null && context.mounted) {
+                                  await _showQr(
+                                    context,
+                                    'Convite para $name',
+                                    invite,
+                                    footer:
+                                        'Código do administrador ${app.crypto.adminCode(network.roster.admin)}',
+                                  );
+                                }
+                              },
+                        icon: const Icon(Icons.person_add_alt_outlined),
+                        label: const Text('Escanear pedido'),
+                      ),
+                    ],
                   ),
               ],
             ),

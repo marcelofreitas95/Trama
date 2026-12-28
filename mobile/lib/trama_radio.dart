@@ -28,6 +28,7 @@ final class RadioInfo {
   bool get storageReady => flags & 8 != 0;
   bool get canProvision => flags & 16 != 0;
   bool get supportsWifi => flags & 32 != 0;
+  bool get canClearNetwork => flags & 64 != 0;
 }
 
 enum WifiLink { off, connecting, connected, disconnected }
@@ -213,6 +214,10 @@ final class TramaRadio {
   }
 
   Future<void> configure(Network network) => _upload(2, network.credentials);
+
+  Future<void> clearNetwork() async {
+    await _command(12);
+  }
 
   Future<WifiInfo> wifiInfo() async {
     final data = await _command(8);

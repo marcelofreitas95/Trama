@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sodium/sodium.dart';
 import 'package:trama/trama_crypto.dart';
+import 'package:trama/trama_invite.dart';
 
 void main() {
   late TramaCrypto crypto;
@@ -83,6 +84,53 @@ void main() {
       other.id,
     ]);
   });
+
+  test(
+    'um QR registra o convidado e entrega a credencial aos dois lados',
+    () async {
+      var host = crypto.createNetwork(admin, owner);
+      final session = await InviteSession.open(crypto, owner, host, (
+        request,
+      ) async {
+        if (!host.roster.members.any(request.member.matches)) {
+          final roster = crypto.signRoster(
+            host.id,
+            owner.signing.secretKey,
+            host.roster.version + 1,
+            [...host.roster.members, request.member],
+          );
+          host = Network(host.id, host.epoch, host.linkKey, roster);
+        }
+        return crypto.makeInvite(host, request, owner);
+      });
+      addTearDown(session.close);
+      final code = session.offer.code;
+      final offer = InviteOffer.read(code, DateTime.now());
+      final entered = await offer.join(crypto, attendee, guest);
+      expect(entered.credentials, host.credentials);
+      expect(entered.roster.members.map((member) => member.id), [
+        admin.id,
+        attendee.id,
+      ]);
+      expect(host.roster.members.any(attendee.matches), isTrue);
+      expect(
+        (await offer.join(crypto, attendee, guest)).credentials,
+        host.credentials,
+      );
+      expect(host.roster.version, 2);
+      await expectLater(
+        offer.join(crypto, other, third),
+        throwsFormatException,
+      );
+      expect(
+        () => InviteOffer.read(
+          code,
+          DateTime.now().add(const Duration(minutes: 16)),
+        ),
+        throwsFormatException,
+      );
+    },
+  );
 
   test('o convite vincula destinatário, desafio, administrador e validade', () {
     expect(

@@ -133,6 +133,18 @@ final class TramaStore {
     'roster': encode64(network.roster.encoded),
   };
 
+  Future<void> clearNetworkData() => db.transaction((txn) async {
+    for (final table in [
+      'outbox',
+      'pending',
+      'receipts',
+      'messages',
+      'rooms',
+    ]) {
+      await txn.delete(table);
+    }
+  });
+
   Uint8List seal(String context, Map<String, dynamic> value) {
     final box = crypto.sodium.crypto.aeadXChaCha20Poly1305IETF;
     final nonce = crypto.random(box.nonceBytes);
