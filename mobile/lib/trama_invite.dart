@@ -72,7 +72,7 @@ final class InviteOffer {
 
   static InviteOffer read(String code, DateTime now) {
     if (!code.startsWith(_prefix) || code.length > 700) {
-      throw const FormatException('Leia o QR de convite da rede Trama.');
+      throw const FormatException('Leia o QR de convite do LoRaWhats.');
     }
     final fields = jsonDecode(
       utf8.decode(decode64(code.substring(_prefix.length))),

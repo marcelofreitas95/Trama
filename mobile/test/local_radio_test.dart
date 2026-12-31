@@ -5,8 +5,34 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:trama/local_radio.dart';
+import 'package:trama/trama_radio.dart';
 
 void main() {
+  test('A potência LoRa só oferece os níveis informados pelo rádio', () {
+    final fixed = LoRaPowerInfo.fromBytes(Uint8List.fromList([0, 1]));
+    expect(fixed.active, LoRaPowerLevel.standard);
+    expect(fixed.options, [LoRaPowerLevel.standard]);
+
+    final adjustable = LoRaPowerInfo.fromBytes(Uint8List.fromList([2, 5]));
+    expect(adjustable.active, LoRaPowerLevel.high);
+    expect(adjustable.options, [LoRaPowerLevel.standard, LoRaPowerLevel.high]);
+  });
+
+  test('A potência ativa precisa ser um dos níveis disponíveis', () {
+    for (final invalid in [
+      [2],
+      [3, 7],
+      [1, 1],
+      [1, 2],
+      [0, 9],
+    ]) {
+      expect(
+        () => LoRaPowerInfo.fromBytes(Uint8List.fromList(invalid)),
+        throwsA(isA<RadioException>()),
+      );
+    }
+  });
+
   late Directory dir;
   late SecurityContext context;
   late Uint8List record;

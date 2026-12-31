@@ -9,11 +9,13 @@ import 'package:sqflite/sqflite.dart';
 
 import 'trama_crypto.dart';
 import 'trama_invite.dart';
+import 'trama_photo.dart';
 import 'trama_radio.dart';
 import 'trama_store.dart';
 import 'trama_voice.dart';
 
 const allRoom = 'todos';
+const _allRoomName = 'Toda a rede';
 const maxTextBytes = 512;
 const maxOutbox = 192;
 const maxPending = 64;
@@ -82,12 +84,17 @@ final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
   bool _background = false;
   bool _syncing = false;
   bool get foregroundBusy => busy && !_syncing;
+  bool _reconnecting = false;
+  bool get reconnecting => info == null && _reconnecting;
   DateTime? _lastWifi;
   static const _channel = MethodChannel('app.trama/background');
 
-  Future<void> _platform(String method) async {
+  Future<void> _platform(
+    String method, [
+    Map<String, String>? arguments,
+  ]) async {
     try {
-      await _channel.invokeMethod<void>(method);
+      await _channel.invokeMethod<void>(method, arguments);
     } on PlatformException {
       // OS background limits must not interrupt a foreground transfer.
     } on MissingPluginException {
@@ -178,6 +185,7 @@ final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
 
   TramaCrypto get crypto => store.crypto;
   Member? get self => store.self;
+  String? get participantName => store.profile['name'] as String?;
   Map<String, dynamic>? get _networkChange =>
       store.profile['networkChange'] as Map<String, dynamic>?;
   bool get changingNetwork => _networkChange != null;
@@ -228,17 +236,18 @@ final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
     synced = false;
     info = null;
     wifiInfo = null;
+    final bonded = device == savedDevice;
+    final pairing = bonded ? store.profile['localRadio'] as String? : null;
+    _reconnecting = bonded;
+    notifyListeners();
     final RadioInfo found;
     try {
-      found = await radio.connect(
-        device,
-        pairing: device == savedDevice
-            ? store.profile['localRadio'] as String?
-            : null,
-      );
+      found = await radio.connect(device, pairing: pairing, bonded: bonded);
     } catch (_) {
       _retry();
       rethrow;
+    } finally {
+      _reconnecting = false;
     }
     final bound = store.profile['node'] as String?;
     if (bound != null && !same(decode64(bound), found.node)) {
@@ -255,6 +264,7 @@ final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
       return;
     }
     info = found;
+    notifyListeners();
     _serviceTimeout?.cancel();
     _serviceTimeout = null;
     if (!_background || defaultTargetPlatform == TargetPlatform.android) {
@@ -262,9 +272,9 @@ final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
     }
     try {
       if (network != null || changingNetwork) {
-        await _sync();
+        await _sync(triedPairing: pairing);
       } else {
-        await _refreshWifi(found);
+        await _refreshWifi(found, triedPairing: pairing);
       }
     } finally {
       _scheduleNext();
@@ -283,9 +293,28 @@ final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
     synced = false;
   });
 
+  Future<bool?> restartRadio() => _run(() async {
+    await radio.restart();
+    return true;
+  }, wait: true);
+
+  Future<LoRaPowerInfo?> readLoRaPower() =>
+      _run(() => radio.loraPower(), wait: true);
+
+  Future<LoRaPowerInfo?> setLoRaPower(LoRaPowerLevel level, Uint8List node) =>
+      _run(() async {
+        final current = info;
+        if (current == null || !same(current.node, node)) {
+          throw const RadioException(
+            'Reconecte o rádio para ajustar a potência.',
+          );
+        }
+        return radio.loraPower(level);
+      }, wait: true);
+
   Future<List<WifiAccessPoint>?> scanWifi() => _run(radio.scanWifi, wait: true);
 
-  Future<void> _refreshWifi(RadioInfo current) async {
+  Future<void> _refreshWifi(RadioInfo current, {String? triedPairing}) async {
     if (!current.supportsWifi) return;
     try {
       final status = await radio.wifiInfo();
@@ -295,13 +324,20 @@ final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
       if (status.link == WifiLink.connected &&
           current.supportsEvents &&
           !radio.usingWifi) {
-        final record = await radio.preferWifi();
+        final pairing = await radio.readWifiPairing();
+        if (!identical(info, current)) return;
         // The TLS identity can take a moment to initialize on first boot.
-        if (record == null) _lastWifi = null;
-        if (record != null && store.profile['localRadio'] != record) {
+        if (pairing == null) {
+          _lastWifi = null;
+          return;
+        }
+        final record = encode64(pairing.data);
+        if (store.profile['localRadio'] != record) {
           await store.save({'localRadio': record});
         }
-        if (record != null) _requestSync();
+        if (!identical(info, current) || record == triedPairing) return;
+        await radio.useWifi(pairing);
+        _requestSync();
       }
     } catch (_) {
       // Keep the last confirmed Wi-Fi status if the optional read fails.
@@ -314,7 +350,7 @@ final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
           // Changing SSID tears down the station interface. Keep the bonded
           // path until the ESP32 confirms association with the new network.
           try {
-            final found = await radio.connect(savedDevice!);
+            final found = await radio.connect(savedDevice!, bonded: true);
             if (!same(found.node, info!.node)) {
               await radio.close();
               throw const RadioException(
@@ -335,17 +371,31 @@ final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
         return result;
       }, wait: true);
 
-  Future<void> name(String name) async => _run(() async {
-    final current = info;
-    if (current == null) {
-      throw const RadioException('Conecte o rádio primeiro.');
+  Future<void> name(String value) async => _run(() async {
+    if (changingNetwork) return;
+    final name = normalizeParticipantName(value);
+    if (name == participantName) return;
+    final changes = <String, dynamic>{'name': name, 'challenge': null};
+    final net = network;
+    if (net != null) {
+      if (administrator) {
+        final roster = crypto.renameParticipant(
+          net,
+          store.identity,
+          net.roster.admin,
+          name,
+        );
+        changes['roster'] = encode64(roster.encoded);
+      } else {
+        final revision = (store.profile['nameRevision'] as int? ?? 0) + 1;
+        changes['nameRevision'] = ParticipantNameChange(
+          revision,
+          name,
+        ).revision;
+      }
     }
-    if (network != null || changingNetwork) return;
-    final me = store.identity.member(current.node, name.trim());
-    me.encode();
-    if (self?.name != me.name) {
-      await store.save({'name': me.name, 'challenge': null});
-    }
+    await store.save(changes);
+    if (net != null) _requestSync();
   }, wait: true);
 
   Future<void> createNetwork() async => _run(() async {
@@ -451,6 +501,8 @@ final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
       'roster': null,
       'radioEpoch': null,
       'announced': null,
+      'nameQueuedRevision': store.profile['nameRevision'],
+      'peerNameRevisions': null,
       'challenge': null,
       'networkChange': null,
       ...replacement,
@@ -579,7 +631,7 @@ final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
       if (peers.isNotEmpty)
         (
           id: allRoom,
-          name: 'Toda a rede',
+          name: _allRoomName,
           members: peers.map((m) => m.id).toList(),
         ),
       for (final peer in peers) privateRoom(peer),
@@ -707,6 +759,9 @@ final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
       if (kind == PayloadKind.audio && !Voice.valid(content)) {
         throw const FormatException('Formato de áudio incompatível.');
       }
+      if (kind == PayloadKind.photo && !await ChatPhoto.valid(content)) {
+        throw const FormatException('Formato ou tamanho da foto incompatível.');
+      }
       final recipients = recipientsFor(room, peers);
       if (recipients.isEmpty) {
         throw const FormatException('A conversa não tem destinatários ativos.');
@@ -727,7 +782,7 @@ final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
         )!;
         if (queued + recipients.length > maxOutbox - maxPending) {
           throw const FormatException(
-            'A fila do Trama está cheia. Sincronize o rádio.',
+            'A fila do LoRaWhats está cheia. Sincronize o rádio.',
           );
         }
         await _saveMessage(txn, messageId, room.id, me.id, kind, content);
@@ -741,7 +796,7 @@ final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
     wait: true,
   );
 
-  Future<void> _saveMessage(
+  Future<bool> _saveMessage(
     DatabaseExecutor db,
     String id,
     String room,
@@ -749,7 +804,7 @@ final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
     PayloadKind kind,
     Uint8List body,
   ) async {
-    await db.insert('messages', {
+    final rowId = await db.insert('messages', {
       'id': id,
       'room': room,
       'unread': origin == self?.id ? 0 : 1,
@@ -760,6 +815,7 @@ final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
         'body': encode64(body),
       }),
     }, conflictAlgorithm: ConflictAlgorithm.ignore);
+    return rowId > 0;
   }
 
   Future<void> _queue(
@@ -793,7 +849,7 @@ final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
     await _drain();
   }
 
-  Future<void> _sync() async {
+  Future<void> _sync({String? triedPairing}) async {
     if (info == null) {
       throw const RadioException('Conecte o rádio para sincronizar.');
     }
@@ -802,7 +858,7 @@ final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
     if (_lastWifi == null ||
         DateTime.now().difference(_lastWifi!).inSeconds >=
             (radio.usingWifi ? 30 : 20)) {
-      await _refreshWifi(status);
+      await _refreshWifi(status, triedPairing: triedPairing);
     }
     if (info == null) return;
     final configured = changingNetwork
@@ -870,6 +926,7 @@ final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
     }
     if (received == 0) await _processPending();
     await _queueRoster();
+    await _queueParticipantName();
     var slots = 24 - configured.outbox;
     final uploads = await store.db.query(
       'outbox',
@@ -947,6 +1004,77 @@ final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
     if (queued) await store.save({'announced': net.roster.version});
   }
 
+  Future<void> _queueParticipantName() async {
+    final revision = store.profile['nameRevision'] as int?;
+    if (administrator ||
+        revision == null ||
+        revision == store.profile['nameQueuedRevision']) {
+      return;
+    }
+    final net = network!;
+    final me = self!;
+    final change = ParticipantNameChange(revision, me.name);
+    final id = crypto.sodium.crypto.genericHash(
+      message: bytes([
+        ...utf8.encode('trama-participant-name-v1'),
+        ...net.id,
+        ...me.signing,
+        ...u32(revision),
+      ]),
+      outLen: 16,
+    );
+    final queued = await store.db.transaction((txn) async {
+      await txn.delete(
+        'outbox',
+        where: 'ref IS NULL AND substr(packet, 26, 1) = ? AND id != ?',
+        whereArgs: [
+          bytes([PayloadKind.participantName.index + 1]),
+          hex(id),
+        ],
+      );
+      final count = Sqflite.firstIntValue(
+        await txn.rawQuery('SELECT count(*) FROM outbox'),
+      )!;
+      if (count >= maxOutbox) return false;
+      await _queue(
+        txn,
+        net,
+        net.roster.admin,
+        PayloadKind.participantName,
+        change.encode(),
+        envelopeId: id,
+      );
+      return true;
+    });
+    if (queued) await store.save({'nameQueuedRevision': revision});
+  }
+
+  Future<void> _applyParticipantName(Network net, Envelope envelope) async {
+    if (!administrator) return;
+    final participant = net.roster.members.singleWhere(
+      (member) => same(member.node, envelope.origin),
+    );
+    if (participant.matches(net.roster.admin)) return;
+    final change = ParticipantNameChange.decode(envelope.body);
+    final peer = hex(participant.signing);
+    final revisions = <String, dynamic>{
+      ...?store.profile['peerNameRevisions'] as Map<String, dynamic>?,
+    };
+    if (change.revision <= (revisions[peer] as int? ?? 0)) return;
+    revisions[peer] = change.revision;
+    final changes = <String, dynamic>{'peerNameRevisions': revisions};
+    if (participant.name != change.name) {
+      final roster = crypto.renameParticipant(
+        net,
+        store.identity,
+        participant,
+        change.name,
+      );
+      changes['roster'] = encode64(roster.encoded);
+    }
+    await store.save(changes);
+  }
+
   Future<void> _processPending() async {
     final cutoff = DateTime.now()
         .subtract(const Duration(days: 7))
@@ -978,29 +1106,23 @@ final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
               net.roster.members.every((m) => roster.members.any(m.matches))) {
             await store.save({'roster': encode64(roster.encoded)});
           }
+        } else if (envelope.kind == PayloadKind.participantName) {
+          await _applyParticipantName(net, envelope);
         } else {
-          final newMessage = await store.db.transaction((txn) async {
-            final isChat =
-                envelope.kind == PayloadKind.text ||
-                envelope.kind == PayloadKind.audio;
-            Future<bool> exists() async => (await txn.query(
-              'messages',
-              columns: ['id'],
-              where: 'id=?',
-              whereArgs: [row['id']],
-            )).isNotEmpty;
-            final unseen = isChat && !await exists();
-            if (await _acceptPayload(txn, net, me, envelope)) {
+          final notification = await store.db.transaction((txn) async {
+            final result = await _acceptPayload(txn, net, me, envelope);
+            if (result.processed) {
               await txn.delete(
                 'pending',
                 where: 'id=?',
                 whereArgs: [row['id']],
               );
-              return unseen && await exists();
             }
-            return false;
+            return result.notification;
           });
-          if (newMessage && _background) unawaited(_platform('message'));
+          if (_background && notification != null) {
+            unawaited(_platform('message', notification));
+          }
           continue;
         }
       } on FormatException {
@@ -1017,7 +1139,9 @@ final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
   int _priority(Map<String, Object?> row) =>
       (row['data'] as Uint8List)[1] == PayloadKind.roster.index + 1 ? 0 : 1;
 
-  Future<bool> _acceptPayload(
+  static const _processed = (processed: true, notification: null);
+
+  Future<({bool processed, Map<String, String>? notification})> _acceptPayload(
     DatabaseExecutor db,
     Network net,
     Member me,
@@ -1027,21 +1151,21 @@ final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
     final origin = hex(envelope.origin);
     final sender = net.roster.members.singleWhere((m) => m.id == origin);
     if (envelope.kind == PayloadKind.receipt) {
-      if (envelope.body.length != 16) return true;
+      if (envelope.body.length != 16) return _processed;
       final original = hex(envelope.body);
       final rows = await db.query(
         'outbox',
         where: 'id=? AND dest=? AND ref IS NOT NULL',
         whereArgs: [original, origin],
       );
-      if (rows.isEmpty) return true;
+      if (rows.isEmpty) return _processed;
       await db.insert('receipts', {
         'id': original,
         'ref': rows.first['ref'],
         'dest': origin,
       }, conflictAlgorithm: ConflictAlgorithm.ignore);
       await db.delete('outbox', where: 'id=?', whereArgs: [original]);
-      return true;
+      return _processed;
     }
     final value = Map<String, dynamic>.from(
       jsonDecode(utf8.decode(envelope.body)) as Map,
@@ -1049,12 +1173,20 @@ final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
     final content = decode64(value['data'] as String);
     if (content.isEmpty ||
         (envelope.kind == PayloadKind.text && content.length > maxTextBytes)) {
-      return true;
+      return _processed;
     }
     if (envelope.kind == PayloadKind.audio && !Voice.valid(content)) {
-      return true;
+      return _processed;
     }
-    if (envelope.kind == PayloadKind.text) utf8.decode(content);
+    if (envelope.kind == PayloadKind.photo && !await ChatPhoto.valid(content)) {
+      return _processed;
+    }
+    final preview = switch (envelope.kind) {
+      PayloadKind.text => utf8.decode(content),
+      PayloadKind.audio => 'Mensagem de voz',
+      PayloadKind.photo => 'Foto',
+      _ => throw const FormatException('Tipo de mensagem incompatível.'),
+    };
     var room = value['all'] == true ? allRoom : origin;
     Room? group;
     if (value['group'] != null) {
@@ -1069,7 +1201,7 @@ final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
           ids.any((id) => !RegExp(r'^[0-9a-f]{16}$').hasMatch(id)) ||
           candidate.name.isEmpty ||
           utf8.encode(candidate.name).length > 48) {
-        return true;
+        return _processed;
       }
       final canonical = _groupData(candidate);
       room = _groupId(canonical);
@@ -1098,7 +1230,7 @@ final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
                 'DELETE FROM outbox WHERE rowid=(SELECT min(rowid) FROM outbox WHERE ref IS NULL AND uploaded=1)',
               ) ==
               0) {
-        return false;
+        return (processed: false, notification: null);
       }
       await _queue(
         db,
@@ -1110,8 +1242,27 @@ final class TramaController extends ChangeNotifier with WidgetsBindingObserver {
       );
     }
     if (group != null) await _saveRoom(db, group);
-    await _saveMessage(db, id, room, origin, envelope.kind, content);
-    return true;
+    final inserted = await _saveMessage(
+      db,
+      id,
+      room,
+      origin,
+      envelope.kind,
+      content,
+    );
+    if (!inserted || origin == me.id) return _processed;
+    final conversation = group?.name ?? (room == allRoom ? _allRoomName : null);
+    return (
+      processed: true,
+      notification: {
+        'id': id,
+        'room': room,
+        'sender': sender.name,
+        'recipient': me.name,
+        'body': preview,
+        'group': ?conversation,
+      },
+    );
   }
 
   @override

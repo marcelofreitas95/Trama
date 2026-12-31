@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as image;
 import 'package:sodium/sodium.dart';
 import 'package:trama/trama_crypto.dart';
 import 'package:trama/trama_controller.dart';
@@ -125,6 +126,58 @@ void main() {
     ]);
   });
 
+  test('o administrador publica o novo nome do membro autenticado', () {
+    final change = ParticipantNameChange(2, '  João Silva  ');
+    final packet = crypto.encrypt(
+      enter(),
+      guest,
+      Envelope(
+        PayloadKind.participantName,
+        attendee.node,
+        admin.node,
+        crypto.random(16),
+        change.encode(),
+      ),
+      admin,
+    );
+    final opened = crypto.decrypt(network, owner, admin.node, packet);
+    expect(opened.kind, PayloadKind.participantName);
+    expect(opened.origin, attendee.node);
+    final request = ParticipantNameChange.decode(opened.body);
+    expect(request.revision, 2);
+    expect(request.name, 'João Silva');
+
+    final updated = crypto.renameParticipant(
+      network,
+      owner,
+      attendee,
+      request.name,
+    );
+    final received = crypto.readRoster(
+      network.id,
+      updated.encoded,
+      trustedAdmin: admin.signing,
+    );
+    expect(received.version, network.roster.version + 1);
+    expect(received.admin.name, admin.name);
+    expect(received.members.singleWhere(attendee.matches).name, 'João Silva');
+    expect(received.members.singleWhere(other.matches).name, other.name);
+    expect(
+      () => crypto.renameParticipant(network, guest, attendee, request.name),
+      throwsFormatException,
+    );
+  });
+
+  test('o nome do participante respeita o limite de bytes em UTF-8', () {
+    expect(normalizeParticipantName('á' * 16), 'á' * 16);
+    expect(() => normalizeParticipantName('á' * 17), throwsFormatException);
+    expect(() => normalizeParticipantName('   '), throwsFormatException);
+    expect(
+      () => ParticipantNameChange.decode(bytes([...u32(0), 65])),
+      throwsFormatException,
+    );
+  });
+
   test(
     'um QR registra o convidado e entrega a credencial aos dois lados',
     () async {
@@ -225,6 +278,35 @@ void main() {
       expect(
         () => crypto.decrypt(network, guest, attendee.node, tampered),
         throwsFormatException,
+      );
+    },
+  );
+
+  test(
+    'preserva os códigos de mensagem e cifra a foto para o destinatário',
+    () {
+      final jpeg = image.encodeJpg(image.Image(width: 48, height: 64));
+      final body = utf8.encode(jsonEncode({'data': encode64(jpeg)}));
+      final packet = crypto.encrypt(
+        network,
+        owner,
+        Envelope(
+          PayloadKind.photo,
+          admin.node,
+          attendee.node,
+          crypto.random(16),
+          body,
+        ),
+        attendee,
+      );
+      final opened = crypto.decrypt(enter(), guest, attendee.node, packet);
+
+      expect(PayloadKind.participantName.index, 4);
+      expect(packet[1], 6);
+      expect(opened.kind, PayloadKind.photo);
+      expect(
+        decode64(jsonDecode(utf8.decode(opened.body))['data'] as String),
+        jpeg,
       );
     },
   );

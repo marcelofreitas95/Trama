@@ -1,19 +1,25 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_reactive_ble/flutter_reactive_ble.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 import 'trama_controller.dart';
 import 'trama_crypto.dart';
+import 'trama_photo.dart';
 import 'trama_radio.dart';
 import 'trama_store.dart';
 import 'trama_voice.dart';
 import 'trama_wifi_dialog.dart';
 
+part 'about_page.dart';
 part 'conversation_widgets.dart';
+
+const _appName = 'LoRaWhats';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -45,7 +51,7 @@ class _TramaAppState extends State<TramaApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Trama',
+      title: _appName,
       debugShowCheckedModeBanner: false,
       theme: tramaTheme(Brightness.light),
       darkTheme: tramaTheme(Brightness.dark),
@@ -54,14 +60,17 @@ class _TramaAppState extends State<TramaApp> {
         builder: (context, snapshot) {
           if (snapshot.hasData) return _Home(snapshot.data!);
           return Scaffold(
-            appBar: AppBar(title: const Text('Trama')),
+            appBar: AppBar(
+              title: const _BrandTitle(),
+              actions: const [_AboutButton()],
+            ),
             body: Center(
               child: snapshot.hasError
                   ? Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         const Text(
-                          'Não foi possível abrir o armazenamento do Trama.',
+                          'Não foi possível abrir o armazenamento do $_appName.',
                         ),
                         TextButton(
                           onPressed: () => setState(() => _opening = _open()),
@@ -116,44 +125,15 @@ class _HomeState extends State<_Home> {
     listenable: app,
     builder: (context, _) => Scaffold(
       appBar: AppBar(
-        title: Row(
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(9),
-              child: Image.asset('assets/trama.png', width: 34),
-            ),
-            const SizedBox(width: 9),
-            Text(
-              'Trama',
-              style: TextStyle(
-                color: Theme.of(context).colorScheme.primary,
-                fontSize: 26,
-                fontWeight: FontWeight.w800,
-                letterSpacing: -1,
-              ),
-            ),
-          ],
-        ),
+        title: const _BrandTitle(),
         actions: [
-          TextButton.icon(
-            onPressed: () => setState(() => _page = 1),
-            icon: Icon(
-              app.info == null
-                  ? Icons.portable_wifi_off
-                  : app.radio.usingWifi
-                  ? Icons.wifi_rounded
-                  : Icons.bluetooth_connected_rounded,
-              size: 18,
-            ),
-            label: Text(
-              app.info == null
-                  ? 'Sem rádio'
-                  : app.radio.usingWifi
-                  ? 'Wi-Fi'
-                  : 'Bluetooth',
-            ),
+          _RadioStatus(
+            connected: app.info != null,
+            reconnecting: app.reconnecting,
+            usingWifi: app.radio.usingWifi,
+            open: () => setState(() => _page = 1),
           ),
-          const SizedBox(width: 8),
+          const _AboutButton(),
         ],
         bottom: PreferredSize(
           preferredSize: const Size.fromHeight(2),
@@ -265,7 +245,20 @@ class _Panel extends StatelessWidget {
           children: [
             Row(
               children: [
-                Icon(icon, color: Theme.of(context).colorScheme.primary),
+                SizedBox.square(
+                  dimension: 38,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: Theme.of(context).colorScheme.primaryContainer,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Icon(
+                      icon,
+                      size: 20,
+                      color: Theme.of(context).colorScheme.onPrimaryContainer,
+                    ),
+                  ),
+                ),
                 const SizedBox(width: 10),
                 Expanded(
                   child: Text(
@@ -348,6 +341,64 @@ class _RadioPageState extends State<_RadioPage> {
     await widget.app.connect(device);
   }
 
+  Future<void> _restart() async {
+    final confirmed = await _confirm(
+      context,
+      'Reiniciar rádio?',
+      'A conexão vai cair por alguns segundos. O $_appName tentará reconectar ao rádio salvo.',
+    );
+    if (!mounted || !confirmed) return;
+    final accepted = await widget.app.restartRadio();
+    if (!mounted || accepted != true) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Reinicialização solicitada.')),
+    );
+  }
+
+  Future<void> _editLoRaPower(Uint8List node) async {
+    final power = await widget.app.readLoRaPower();
+    if (!mounted || power == null) return;
+    final level = await showDialog<LoRaPowerLevel>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Potência de transmissão LoRa'),
+        scrollable: true,
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            for (final option in power.options)
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(option.label),
+                selected: option == power.active,
+                trailing: option == power.active
+                    ? const Icon(Icons.check)
+                    : null,
+                onTap: option == power.active
+                    ? null
+                    : () => Navigator.pop(context, option),
+              ),
+            if (power.options.length == 1)
+              const Text('Este firmware disponibiliza apenas o nível padrão.'),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Fechar'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || level == null) return;
+    final applied = await widget.app.setLoRaPower(level, node);
+    if (!mounted || applied == null) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('Potência LoRa salva: ${applied.active.label}.')),
+    );
+  }
+
   @override
   void dispose() {
     _timeout?.cancel();
@@ -368,16 +419,18 @@ class _RadioPageState extends State<_RadioPage> {
             icon: app.savedDevice == null
                 ? Icons.bluetooth_searching
                 : Icons.cell_tower,
-            title: app.savedDevice == null
+            title: app.reconnecting
+                ? 'Reconectando ao rádio salvo'
+                : app.savedDevice == null
                 ? 'Vincular rádio'
-                : 'Conectar ao rádio',
+                : 'Rádio salvo',
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
                   app.savedDevice == null
-                      ? 'Ligue o rádio e busque pelo Bluetooth. Depois do primeiro vínculo, o Trama usa o Wi-Fi quando disponível.'
-                      : 'A reconexão prioriza o Wi-Fi local. Se o rádio estiver fora de alcance pela rede, o Trama tenta o Bluetooth.',
+                      ? 'Ligue o rádio e busque pelo Bluetooth. Depois do primeiro vínculo, o $_appName usa o Wi-Fi quando disponível.'
+                      : 'A reconexão prioriza o Wi-Fi local. Se o rádio estiver fora de alcance pela rede, o $_appName tenta o Bluetooth.',
                 ),
                 const SizedBox(height: 14),
                 Wrap(
@@ -412,7 +465,7 @@ class _RadioPageState extends State<_RadioPage> {
           for (final device in _nearby.values)
             ListTile(
               leading: const Icon(Icons.cell_tower),
-              title: Text(device.name.isEmpty ? 'Rádio Trama' : device.name),
+              title: Text(device.name.isEmpty ? 'Rádio LoRa' : device.name),
               subtitle: Text('Bluetooth · ${device.rssi} dBm'),
               trailing: const Icon(Icons.chevron_right),
               enabled: !app.busy,
@@ -474,6 +527,19 @@ class _RadioPageState extends State<_RadioPage> {
                       onPressed: app.busy ? null : app.disconnect,
                       child: const Text('Desconectar'),
                     ),
+                    OutlinedButton.icon(
+                      onPressed: app.busy ? null : _restart,
+                      icon: const Icon(Icons.restart_alt),
+                      label: const Text('Reiniciar rádio'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed:
+                          app.busy || !radio.radioReady || !radio.txEnabled
+                          ? null
+                          : () => _editLoRaPower(radio.node),
+                      icon: const Icon(Icons.tune),
+                      label: const Text('Potência de transmissão LoRa'),
+                    ),
                   ],
                 ),
               ],
@@ -531,12 +597,28 @@ class _NetworkPage extends StatelessWidget {
   const _NetworkPage(this.app);
   final TramaController app;
 
+  Future<void> _editName(BuildContext context) async {
+    final name = await _ask(
+      context,
+      'Nome do participante',
+      'Seu nome',
+      initial: app.participantName,
+      action: 'Salvar',
+      validate: (value) {
+        try {
+          normalizeParticipantName(value);
+          return null;
+        } on FormatException catch (error) {
+          return error.message;
+        }
+      },
+    );
+    if (name != null && context.mounted) await app.name(name);
+  }
+
   Future<bool> _ensureName(BuildContext context) async {
-    if (app.self != null) return true;
-    final name = await _ask(context, 'Nome na rede', 'Seu nome');
-    if (name == null || !context.mounted) return false;
-    await app.name(name);
-    return app.self != null;
+    if (app.participantName == null) await _editName(context);
+    return context.mounted && app.self != null;
   }
 
   Future<void> _join(BuildContext context) async {
@@ -582,12 +664,30 @@ class _NetworkPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final network = app.network;
-    final me = app.self;
+    final name = app.participantName;
     final canJoin = !app.busy && app.info != null;
     return ListView(
       padding: const EdgeInsets.all(20),
       children: [
         const _Heading('Rede'),
+        _Panel(
+          icon: Icons.person_outline,
+          title: 'Seu nome',
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(name ?? 'Defina como você aparece na rede.'),
+              ),
+              TextButton.icon(
+                onPressed: app.changingNetwork
+                    ? null
+                    : () => _editName(context),
+                icon: const Icon(Icons.edit_outlined),
+                label: Text(name == null ? 'Definir' : 'Editar'),
+              ),
+            ],
+          ),
+        ),
         if (app.changingNetwork)
           const _Alert(
             'Reconecte ou sincronize o rádio para concluir a alteração.',
@@ -595,13 +695,13 @@ class _NetworkPage extends StatelessWidget {
         else if (network == null)
           _Panel(
             icon: Icons.key_outlined,
-            title: me == null ? 'Sua identidade' : me.name,
+            title: 'Entrar na rede',
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
                   app.info == null
-                      ? 'Conecte o rádio e escolha o nome que aparecerá para os participantes.'
+                      ? 'Conecte o rádio para criar uma rede ou aceitar um convite.'
                       : 'Crie uma rede ou escaneie o QR de convite de outra pessoa.',
                 ),
                 const SizedBox(height: 14),
@@ -693,7 +793,6 @@ class _NetworkPage extends StatelessWidget {
                   '${hex(network.id).substring(0, 8).toUpperCase()} · '
                   '${network.roster.members.length} de 8 participantes · época ${network.epoch}',
                 ),
-                Text('Seu nome: ${me!.name}'),
                 const SizedBox(height: 14),
                 if (!app.synced)
                   const Padding(
@@ -869,30 +968,40 @@ Future<String?> _ask(
   String title,
   String label, {
   String? initial,
+  String action = 'Continuar',
+  String? Function(String)? validate,
 }) async {
+  final form = GlobalKey<FormState>();
   var value = initial ?? '';
   return showDialog<String>(
     context: context,
-    builder: (context) => AlertDialog(
-      title: Text(title),
-      content: TextFormField(
-        initialValue: initial,
-        autofocus: true,
-        onChanged: (text) => value = text,
-        decoration: InputDecoration(labelText: label),
-        onFieldSubmitted: (_) => Navigator.pop(context, value),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text('Cancelar'),
+    builder: (context) {
+      void submit() {
+        if (form.currentState!.validate()) Navigator.pop(context, value);
+      }
+
+      return AlertDialog(
+        title: Text(title),
+        content: Form(
+          key: form,
+          child: TextFormField(
+            initialValue: initial,
+            autofocus: true,
+            onChanged: (text) => value = text,
+            decoration: InputDecoration(labelText: label),
+            validator: validate == null ? null : (_) => validate(value),
+            onFieldSubmitted: (_) => submit(),
+          ),
         ),
-        FilledButton(
-          onPressed: () => Navigator.pop(context, value),
-          child: const Text('Continuar'),
-        ),
-      ],
-    ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(onPressed: submit, child: Text(action)),
+        ],
+      );
+    },
   );
 }
 
@@ -962,7 +1071,7 @@ class _ScannerState extends State<_Scanner> {
         child: Padding(
           padding: EdgeInsets.all(20),
           child: Text(
-            'A câmera está indisponível. Confira a permissão do Trama.',
+            'A câmera está indisponível. Confira a permissão do $_appName.',
             textAlign: TextAlign.center,
           ),
         ),
@@ -1063,11 +1172,57 @@ class _ChatState extends State<_Chat> {
   Timer? _cutoff;
   bool _recording = false;
   bool _micBusy = false;
+  bool _pickingPhoto = false;
   String? _playing;
   String? _problem;
-  List<int>? _draft;
+  Uint8List? _draftAudio;
+  Uint8List? _draftPhoto;
   TramaController get app => widget.app;
   Room get room => widget.room;
+
+  Future<void> _chooseEmoji() async {
+    final emoji = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      useSafeArea: true,
+      builder: (_) => const _EmojiPicker(),
+    );
+    if (!mounted || emoji == null) return;
+    final value = text.value;
+    final selection = value.selection.isValid
+        ? value.selection
+        : TextSelection.collapsed(offset: value.text.length);
+    text.value = TextEditingValue(
+      text: value.text.replaceRange(selection.start, selection.end, emoji),
+      selection: TextSelection.collapsed(
+        offset: selection.start + emoji.length,
+      ),
+    );
+  }
+
+  Future<void> _choosePhoto() async {
+    setState(() {
+      _pickingPhoto = true;
+      _problem = null;
+    });
+    try {
+      final photo = await ImagePicker().pickImage(
+        source: ImageSource.gallery,
+        maxWidth: 320,
+        maxHeight: 320,
+        requestFullMetadata: false,
+      );
+      if (photo == null || !mounted) return;
+      final thumbnail = await ChatPhoto.compress(await photo.readAsBytes());
+      if (mounted) _draftPhoto = thumbnail;
+    } on FormatException catch (error) {
+      if (mounted) _problem = error.message;
+    } on Exception {
+      if (mounted) _problem = 'Não foi possível abrir a foto escolhida.';
+    } finally {
+      if (mounted) setState(() => _pickingPhoto = false);
+    }
+  }
 
   Future<void> _record() async {
     if (_micBusy) return;
@@ -1078,7 +1233,7 @@ class _ChatState extends State<_Chat> {
     try {
       if (_recording) {
         _cutoff?.cancel();
-        _draft = await voice.finish();
+        _draftAudio = await voice.finish();
         _recording = false;
       } else {
         await voice.start();
@@ -1127,23 +1282,31 @@ class _ChatState extends State<_Chat> {
   Future<void> _send() async {
     if (sending) return;
     final value = text.text.trim();
-    final audio = _draft;
-    if (audio == null && value.isEmpty) return;
+    final photo = _draftPhoto;
+    final audio = _draftAudio;
+    if (photo == null && audio == null && value.isEmpty) return;
+    final kind = photo != null
+        ? PayloadKind.photo
+        : audio != null
+        ? PayloadKind.audio
+        : PayloadKind.text;
     setState(() {
       sending = true;
       _problem = null;
     });
     final sent = await app.send(
       room,
-      audio == null ? PayloadKind.text : PayloadKind.audio,
-      bytes(audio ?? utf8.encode(value)),
+      kind,
+      photo ?? audio ?? bytes(utf8.encode(value)),
     );
     if (!mounted) return;
     setState(() {
       sending = false;
       if (sent == true) {
-        if (audio != null) {
-          _draft = null;
+        if (photo != null) {
+          _draftPhoto = null;
+        } else if (audio != null) {
+          _draftAudio = null;
         } else if (text.text.trim() == value) {
           text.clear();
         }
@@ -1178,9 +1341,7 @@ class _ChatState extends State<_Chat> {
       final private = isPrivate(room);
       final count = recipientsFor(room, app.peers).length;
       return Scaffold(
-        backgroundColor: c.brightness == Brightness.dark
-            ? const Color(0xff0a1519)
-            : const Color(0xffeaf0e9),
+        backgroundColor: c.surfaceContainerLow,
         appBar: AppBar(
           titleSpacing: 0,
           title: InkWell(
@@ -1388,22 +1549,49 @@ class _ChatState extends State<_Chat> {
     child: ValueListenableBuilder(
       valueListenable: text,
       builder: (context, value, _) {
-        final audio = _draft != null;
-        final hasMessage = audio || value.text.trim().isNotEmpty;
+        final audio = _draftAudio != null;
+        final photo = _draftPhoto;
+        final hasMessage =
+            photo != null || audio || value.text.trim().isNotEmpty;
+        final controlsDisabled = sending || _micBusy || _pickingPhoto;
         return Row(
           crossAxisAlignment: CrossAxisAlignment.end,
           children: [
             Expanded(
               child: Material(
                 color: c.surface,
-                borderRadius: BorderRadius.circular(26),
-                child: audio
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(26),
+                  side: BorderSide(color: c.outlineVariant),
+                ),
+                child: photo != null
                     ? Row(
                         children: [
                           IconButton(
                             onPressed: sending
                                 ? null
-                                : () => setState(() => _draft = null),
+                                : () => setState(() => _draftPhoto = null),
+                            tooltip: 'Descartar foto',
+                            icon: const Icon(Icons.delete_outline),
+                          ),
+                          Expanded(
+                            child: Padding(
+                              padding: const EdgeInsets.fromLTRB(0, 6, 10, 6),
+                              child: Align(
+                                alignment: Alignment.centerLeft,
+                                child: _PhotoThumbnail(photo, maxSide: 88),
+                              ),
+                            ),
+                          ),
+                        ],
+                      )
+                    : audio
+                    ? Row(
+                        children: [
+                          IconButton(
+                            onPressed: sending
+                                ? null
+                                : () => setState(() => _draftAudio = null),
                             tooltip: 'Descartar áudio',
                             icon: const Icon(Icons.delete_outline),
                           ),
@@ -1422,13 +1610,24 @@ class _ChatState extends State<_Chat> {
                         minLines: 1,
                         maxLines: 5,
                         textCapitalization: TextCapitalization.sentences,
-                        decoration: const InputDecoration(
+                        decoration: InputDecoration(
                           filled: false,
                           border: InputBorder.none,
                           hintText: 'Mensagem',
-                          contentPadding: EdgeInsets.symmetric(
-                            horizontal: 19,
+                          contentPadding: const EdgeInsets.symmetric(
                             vertical: 13,
+                          ),
+                          prefixIcon: IconButton(
+                            onPressed: controlsDisabled ? null : _chooseEmoji,
+                            tooltip: 'Inserir emoji',
+                            icon: const Icon(
+                              Icons.sentiment_satisfied_alt_outlined,
+                            ),
+                          ),
+                          suffixIcon: IconButton(
+                            onPressed: controlsDisabled ? null : _choosePhoto,
+                            tooltip: 'Escolher foto da galeria',
+                            icon: const Icon(Icons.photo_outlined),
                           ),
                         ),
                       ),
@@ -1440,19 +1639,25 @@ class _ChatState extends State<_Chat> {
                 minimumSize: const Size.square(50),
                 backgroundColor: _recording ? c.error : c.primary,
               ),
-              onPressed: sending || _micBusy
+              onPressed: controlsDisabled
                   ? null
+                  : _recording
+                  ? _record
                   : hasMessage
                   ? _send
                   : _record,
               tooltip: _recording
                   ? 'Encerrar gravação'
+                  : _pickingPhoto
+                  ? 'Preparando foto'
+                  : photo != null
+                  ? 'Enviar foto'
                   : audio
                   ? 'Enviar áudio'
                   : hasMessage
                   ? 'Enviar mensagem'
                   : 'Gravar áudio',
-              icon: sending
+              icon: sending || _pickingPhoto
                   ? const SizedBox.square(
                       dimension: 18,
                       child: CircularProgressIndicator(strokeWidth: 2),
@@ -1534,6 +1739,8 @@ class _ChatState extends State<_Chat> {
                 utf8.decode(message.body),
                 style: const TextStyle(fontSize: 16, height: 1.3),
               )
+            else if (message.kind == PayloadKind.photo)
+              _PhotoThumbnail(message.body)
             else
               TextButton.icon(
                 onPressed: _recording ? null : () => _play(message),

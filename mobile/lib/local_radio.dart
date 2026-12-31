@@ -63,6 +63,7 @@ final class LocalRadio {
     LocalPairing pairing, {
     int port = 49731,
   }) async {
+    final elapsed = Stopwatch()..start();
     final tcp = await Socket.connect(
       pairing.host,
       port,
@@ -71,11 +72,23 @@ final class LocalRadio {
     SecureSocket? socket;
     try {
       tcp.setOption(SocketOption.tcpNoDelay, true);
-      socket = await SecureSocket.secure(
+      final handshake = SecureSocket.secure(
         tcp,
         context: SecurityContext(withTrustedRoots: false),
         onBadCertificate: pairing.accepts,
-      ).timeout(_wait);
+      );
+      socket = await handshake.timeout(
+        _wait - elapsed.elapsed,
+        onTimeout: () {
+          unawaited(
+            handshake.then<void>(
+              (lateSocket) => lateSocket.destroy(),
+              onError: (Object _) {},
+            ),
+          );
+          throw TimeoutException('O rádio não completou a conexão TLS.');
+        },
+      );
       final cert = socket.peerCertificate;
       if (cert == null || !pairing.accepts(cert)) {
         throw const HandshakeException('Rádio desconhecido.');
@@ -95,7 +108,10 @@ final class LocalRadio {
         onDone: local.close,
         cancelOnError: true,
       );
-      final reply = await local._exchange(pairing._proof);
+      final reply = await local._exchange(
+        pairing._proof,
+        timeout: _wait - elapsed.elapsed,
+      );
       if (reply.length != 1 || reply.first != 1 || local._closed) {
         throw const HandshakeException('Vínculo inválido.');
       }
@@ -135,14 +151,17 @@ final class LocalRadio {
     return _exchange([...u16(value.length), ...value]);
   }
 
-  Future<Uint8List> _exchange(List<int> bytes) async {
+  Future<Uint8List> _exchange(
+    List<int> bytes, {
+    Duration timeout = _wait,
+  }) async {
     if (_closed || _pending != null) {
       throw const SocketException('Canal Wi-Fi indisponível.');
     }
     final pending = _pending = Completer<Uint8List>();
     try {
       _socket.add(bytes);
-      return await pending.future.timeout(_wait);
+      return await pending.future.timeout(timeout);
     } catch (_) {
       _pending = null;
       close();

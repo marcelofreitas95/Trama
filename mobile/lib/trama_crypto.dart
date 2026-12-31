@@ -33,6 +33,14 @@ Uint8List decode64(String value) =>
 String encode64(List<int> value) => base64Url.encode(value).replaceAll('=', '');
 int timestamp(DateTime time) => time.millisecondsSinceEpoch ~/ 1000;
 
+String normalizeParticipantName(String value) {
+  final name = value.trim();
+  if (name.isEmpty || utf8.encode(name).length > 32) {
+    throw const FormatException('Informe um nome de até 32 bytes.');
+  }
+  return name;
+}
+
 final class _Reader {
   _Reader(this.data);
   final Uint8List data;
@@ -65,17 +73,13 @@ final class Member {
       same(box, member.box);
 
   Uint8List encode() {
-    final nameBytes = utf8.encode(name.trim());
+    final nameBytes = utf8.encode(normalizeParticipantName(name));
     if (node.length != 8 ||
         node.every((b) => b == 0) ||
         node.every((b) => b == 255) ||
         signing.length != 32 ||
-        box.length != 32 ||
-        nameBytes.isEmpty ||
-        nameBytes.length > 32) {
-      throw const FormatException(
-        'Identidade inválida. Use um nome de até 32 bytes.',
-      );
+        box.length != 32) {
+      throw const FormatException('Identidade inválida.');
     }
     return Uint8List.fromList([
       ...node,
@@ -140,7 +144,28 @@ final class JoinRequest {
   final Uint8List challenge;
 }
 
-enum PayloadKind { text, audio, roster, receipt }
+enum PayloadKind { text, audio, roster, receipt, participantName, photo }
+
+final class ParticipantNameChange {
+  ParticipantNameChange(this.revision, String value)
+    : name = normalizeParticipantName(value) {
+    if (revision < 1 || revision > 0xffffffff) {
+      throw const FormatException('Versão do nome inválida.');
+    }
+  }
+
+  factory ParticipantNameChange.decode(Uint8List body) {
+    if (body.length < 5 || body.length > 36) {
+      throw const FormatException('Alteração de nome inválida.');
+    }
+    return ParticipantNameChange(read32(body), utf8.decode(body.sublist(4)));
+  }
+
+  final int revision;
+  final String name;
+
+  Uint8List encode() => bytes([...u32(revision), ...utf8.encode(name)]);
+}
 
 final class Envelope {
   const Envelope(this.kind, this.origin, this.destination, this.id, this.body);
@@ -242,6 +267,18 @@ final class TramaCrypto {
       Uint8List.fromList(data),
     );
   }
+
+  Roster renameParticipant(
+    Network net,
+    Identity admin,
+    Member participant,
+    String name,
+  ) => signRoster(net.id, admin.signing.secretKey, net.roster.version + 1, [
+    for (final member in net.roster.members)
+      member.matches(participant)
+          ? Member(member.node, member.signing, member.box, name)
+          : member,
+  ]);
 
   Network createNetwork(Member admin, Identity identity) {
     var net = random(8);

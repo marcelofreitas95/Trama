@@ -7,7 +7,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>Trama</string>
+	<string>LoRaWhats</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -15,7 +15,7 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>trama</string>
+	<string>LoRaWhats</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -31,13 +31,15 @@
 		<string>bluetooth-central</string>
 	</array>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>O Trama usa Bluetooth para configurar o rádio e trocar mensagens quando o Wi-Fi local está indisponível.</string>
+	<string>O LoRaWhats usa Bluetooth para configurar o rádio e trocar mensagens quando o Wi-Fi local está indisponível.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>O Trama usa a rede local para trocar mensagens com seu rádio e aceitar convites por QR Code.</string>
+	<string>O LoRaWhats usa a rede local para trocar mensagens com seu rádio e aceitar convites por QR Code.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>O Trama usa a câmera para ler QR Codes de convite.</string>
+	<string>O LoRaWhats usa a câmera para ler QR Codes de convite.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>O LoRaWhats usa sua galeria para você escolher a foto que deseja enviar.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>O Trama usa o microfone para gravar mensagens de voz.</string>
+	<string>O LoRaWhats usa o microfone para gravar mensagens de voz.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

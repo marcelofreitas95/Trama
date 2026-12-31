@@ -3,17 +3,24 @@ part of 'main.dart';
 ThemeData tramaTheme(Brightness brightness) {
   final dark = brightness == Brightness.dark;
   final colors = ColorScheme.fromSeed(
-    seedColor: const Color(0xff00816b),
+    seedColor: const Color(0xff5541c3),
     brightness: brightness,
-    primary: dark ? const Color(0xff60dfb5) : const Color(0xff00745e),
-    onPrimary: dark ? const Color(0xff00382e) : Colors.white,
-    surface: dark ? const Color(0xff101c20) : Colors.white,
+    primary: dark ? const Color(0xffc9bcff) : const Color(0xff503ab4),
+    onPrimary: dark ? const Color(0xff29176d) : Colors.white,
+    surface: dark ? const Color(0xff19162a) : const Color(0xfffdfbff),
     surfaceContainerLow: dark
-        ? const Color(0xff19292c)
-        : const Color(0xfff1f5f4),
+        ? const Color(0xff211d35)
+        : const Color(0xfff3f0fa),
     secondaryContainer: dark
-        ? const Color(0xff185744)
-        : const Color(0xffd5f7e8),
+        ? const Color(0xff392c64)
+        : const Color(0xffebe3ff),
+    onSecondaryContainer: dark
+        ? const Color(0xffeee7ff)
+        : const Color(0xff291b54),
+    tertiaryContainer: dark ? const Color(0xff20483f) : const Color(0xffd4f6eb),
+    onTertiaryContainer: dark
+        ? const Color(0xffbcf4e1)
+        : const Color(0xff164c3f),
   );
   return ThemeData(
     colorScheme: colors,
@@ -27,8 +34,13 @@ ThemeData tramaTheme(Brightness brightness) {
     navigationBarTheme: NavigationBarThemeData(
       backgroundColor: colors.surface,
       elevation: 0,
-      height: 72,
+      height: 68,
       indicatorColor: colors.secondaryContainer,
+    ),
+    filledButtonTheme: FilledButtonThemeData(
+      style: FilledButton.styleFrom(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      ),
     ),
     floatingActionButtonTheme: FloatingActionButtonThemeData(
       elevation: 2,
@@ -44,6 +56,77 @@ ThemeData tramaTheme(Brightness brightness) {
       ),
     ),
   );
+}
+
+class _BrandTitle extends StatelessWidget {
+  const _BrandTitle();
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Row(
+      children: [
+        Image.asset('assets/trama.png', width: 34, excludeFromSemantics: true),
+        const SizedBox(width: 9),
+        Flexible(
+          child: FittedBox(
+            alignment: Alignment.centerLeft,
+            fit: BoxFit.scaleDown,
+            child: Text(
+              _appName,
+              style: TextStyle(
+                color: colors.onSurface,
+                fontSize: 23,
+                fontWeight: FontWeight.w800,
+                letterSpacing: -.75,
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _RadioStatus extends StatelessWidget {
+  const _RadioStatus({
+    required this.connected,
+    required this.reconnecting,
+    required this.usingWifi,
+    required this.open,
+  });
+
+  final bool connected;
+  final bool reconnecting;
+  final bool usingWifi;
+  final VoidCallback open;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final (icon, label) = switch ((connected, reconnecting, usingWifi)) {
+      (true, _, true) => (Icons.wifi_rounded, 'Wi-Fi'),
+      (true, _, false) => (Icons.bluetooth_connected_rounded, 'Bluetooth'),
+      (false, true, _) => (Icons.sync_rounded, 'Reconectando'),
+      _ => (Icons.portable_wifi_off_rounded, 'Sem rádio'),
+    };
+    return TextButton.icon(
+      onPressed: open,
+      style: TextButton.styleFrom(
+        backgroundColor: connected
+            ? colors.tertiaryContainer
+            : colors.surfaceContainerHigh,
+        foregroundColor: connected
+            ? colors.onTertiaryContainer
+            : colors.onSurfaceVariant,
+        padding: const EdgeInsets.symmetric(horizontal: 11),
+        minimumSize: const Size(0, 34),
+        iconSize: 17,
+      ),
+      icon: Icon(icon),
+      label: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
+    );
+  }
 }
 
 String _clock(DateTime date) =>
@@ -83,11 +166,11 @@ class _Avatar extends StatelessWidget {
       if (words.length > 1) words.last,
     ].map((word) => word.characters.take(1)).join().toUpperCase();
     const palette = [
-      Color(0xff167365),
-      Color(0xff4160a0),
-      Color(0xff97425f),
-      Color(0xff795495),
-      Color(0xff975623),
+      Color(0xff5550a1),
+      Color(0xff286573),
+      Color(0xff923d65),
+      Color(0xff744494),
+      Color(0xff985126),
     ];
     return CircleAvatar(
       radius: radius,
@@ -252,7 +335,11 @@ class _ConversationsState extends State<_Conversations> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Image.asset('assets/trama.png', width: 90),
+              Image.asset(
+                'assets/trama.png',
+                width: 90,
+                excludeFromSemantics: true,
+              ),
               const SizedBox(height: 24),
               Text(
                 setup ? 'Converse sem internet' : 'Convide alguém',
@@ -363,7 +450,9 @@ class _ConversationsState extends State<_Conversations> {
                           fontWeight: filter == i
                               ? FontWeight.w700
                               : FontWeight.w500,
-                          color: filter == i ? c.primary : c.onSurfaceVariant,
+                          color: filter == i
+                              ? c.onSecondaryContainer
+                              : c.onSurfaceVariant,
                         ),
                       ),
                     ),
@@ -386,16 +475,113 @@ class _ConversationsState extends State<_Conversations> {
                 ),
               ),
             for (final item in items)
-              _ConversationTile(
-                item,
-                app.self!.id,
-                () => widget.onChat(item.room),
+              Card(
+                margin: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+                elevation: 0,
+                color: item.unread > 0 ? c.surfaceContainerLow : c.surface,
+                clipBehavior: Clip.antiAlias,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(16),
+                  side: BorderSide(color: c.outlineVariant),
+                ),
+                child: _ConversationTile(
+                  item,
+                  app.self!.id,
+                  () => widget.onChat(item.room),
+                ),
               ),
           ],
         );
       },
     );
   }
+}
+
+class _EmojiPicker extends StatelessWidget {
+  const _EmojiPicker();
+
+  static const _emojis = [
+    '😀',
+    '😊',
+    '😂',
+    '🤣',
+    '😉',
+    '😍',
+    '🥰',
+    '😎',
+    '🤔',
+    '😅',
+    '🙃',
+    '😮',
+    '😢',
+    '😭',
+    '😡',
+    '😴',
+    '👍',
+    '👎',
+    '👋',
+    '🙌',
+    '👏',
+    '🙏',
+    '🤝',
+    '💪',
+    '❤️',
+    '💚',
+    '🎉',
+    '🔥',
+    '✨',
+    '💯',
+    '✅',
+    '❌',
+    '📍',
+    '📻',
+    '👀',
+    '🆘',
+  ];
+
+  @override
+  Widget build(BuildContext context) => SafeArea(
+    top: false,
+    child: SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+      child: Center(
+        child: Wrap(
+          alignment: WrapAlignment.center,
+          children: [
+            for (final emoji in _emojis)
+              TextButton(
+                onPressed: () => Navigator.pop(context, emoji),
+                style: TextButton.styleFrom(
+                  minimumSize: const Size.square(48),
+                  padding: EdgeInsets.zero,
+                ),
+                child: Text(emoji, style: const TextStyle(fontSize: 25)),
+              ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+class _PhotoThumbnail extends StatelessWidget {
+  const _PhotoThumbnail(this.body, {this.maxSide = 160});
+  final Uint8List body;
+  final double maxSide;
+
+  @override
+  Widget build(BuildContext context) => ClipRRect(
+    borderRadius: BorderRadius.circular(10),
+    child: ConstrainedBox(
+      constraints: BoxConstraints(maxWidth: maxSide, maxHeight: maxSide),
+      child: Image.memory(
+        body,
+        fit: BoxFit.contain,
+        semanticLabel: 'Foto',
+        errorBuilder: (_, _, _) => const Text('Foto indisponível'),
+      ),
+    ),
+  );
 }
 
 class _ConversationTile extends StatelessWidget {
@@ -415,9 +601,12 @@ class _ConversationTile extends StatelessWidget {
               : room.id == allRoom
               ? 'Mensagem para todos'
               : '${room.members.length} participantes'
-        : last.kind == PayloadKind.audio
-        ? 'Mensagem de voz'
-        : utf8.decode(last.body).replaceAll('\n', ' ');
+        : switch (last.kind) {
+            PayloadKind.text => utf8.decode(last.body).replaceAll('\n', ' '),
+            PayloadKind.audio => 'Mensagem de voz',
+            PayloadKind.photo => 'Foto',
+            _ => '',
+          };
     return ListTile(
       minVerticalPadding: 12,
       horizontalTitleGap: 14,
@@ -439,6 +628,10 @@ class _ConversationTile extends StatelessWidget {
           ],
           if (last?.kind == PayloadKind.audio) ...[
             const Icon(Icons.mic_rounded, size: 16),
+            const SizedBox(width: 3),
+          ],
+          if (last?.kind == PayloadKind.photo) ...[
+            const Icon(Icons.photo_outlined, size: 16),
             const SizedBox(width: 3),
           ],
           if (last == null && isPrivate(room)) ...[

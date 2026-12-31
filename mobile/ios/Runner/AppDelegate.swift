@@ -21,11 +21,19 @@ import UserNotifications
       case "start":
         center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
       case "message":
+        guard let arguments = call.arguments as? [String: String],
+              let id = arguments["id"], let room = arguments["room"],
+              let sender = arguments["sender"], let body = arguments["body"] else {
+          result(FlutterError(code: "message", message: "Notificação inválida.", details: nil))
+          return
+        }
         let content = UNMutableNotificationContent()
-        content.title = "Trama"
-        content.body = "Você recebeu uma nova mensagem."
+        content.title = sender
+        content.subtitle = arguments["group"] ?? ""
+        content.body = body
+        content.threadIdentifier = room
         content.sound = .default
-        center.add(UNNotificationRequest(identifier: "trama.message", content: content, trigger: nil),
+        center.add(UNNotificationRequest(identifier: "trama.message.\(id)", content: content, trigger: nil),
                    withCompletionHandler: nil)
       case "stop": break
       default:

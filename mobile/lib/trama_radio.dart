@@ -36,6 +36,43 @@ final class RadioInfo {
 int blePayload(int mtu, {required bool upgraded}) =>
     upgraded ? (mtu - 3).clamp(20, 180) : 20;
 
+enum LoRaPowerLevel {
+  standard('Padrão'),
+  low('Baixa'),
+  high('Alta');
+
+  const LoRaPowerLevel(this.label);
+  final String label;
+}
+
+final class LoRaPowerInfo {
+  const LoRaPowerInfo._(this.active, this.options);
+
+  factory LoRaPowerInfo.fromBytes(Uint8List? data) {
+    if (data == null ||
+        data.length != 2 ||
+        data[0] >= LoRaPowerLevel.values.length ||
+        (data[1] & 0x01) == 0 ||
+        (data[1] & ~0x07) != 0 ||
+        (data[1] & (1 << data[0])) == 0) {
+      throw const RadioException(
+        'O rádio retornou uma potência LoRa inválida.',
+      );
+    }
+    return LoRaPowerInfo._(
+      LoRaPowerLevel.values[data[0]],
+      List.unmodifiable(
+        LoRaPowerLevel.values.where(
+          (level) => (data[1] & (1 << level.index)) != 0,
+        ),
+      ),
+    );
+  }
+
+  final LoRaPowerLevel active;
+  final List<LoRaPowerLevel> options;
+}
+
 enum WifiLink { off, connecting, connected, disconnected }
 
 enum WifiAttempt { none, pending, success, failed, storageError }
@@ -64,6 +101,7 @@ final class RadioException implements Exception {
 }
 
 final class TramaRadio {
+  static const _loRaPowerCommand = 16;
   static final service = Uuid.parse('e21b1000-7eb3-4d65-9e13-750f73db447a');
   static final _write = Uuid.parse('e21b1001-7eb3-4d65-9e13-750f73db447a');
   static final _read = Uuid.parse('e21b1002-7eb3-4d65-9e13-750f73db447a');
@@ -104,7 +142,7 @@ final class TramaRadio {
         .timeout(const Duration(seconds: 5));
     if (status != BleStatus.ready) {
       throw const RadioException(
-        'Ative o Bluetooth e confira a permissão do Trama.',
+        'Ative o Bluetooth e confira a permissão do LoRaWhats.',
       );
     }
     yield* _ble.scanForDevices(
@@ -113,18 +151,22 @@ final class TramaRadio {
     );
   }
 
-  Future<RadioInfo> connect(String id, {String? pairing}) async {
+  Future<RadioInfo> connect(
+    String id, {
+    String? pairing,
+    bool bonded = false,
+  }) async {
     await close();
     if (pairing != null) {
       try {
         final saved = LocalPairing(decode64(pairing));
         try {
-          await _useWifi(saved);
+          await useWifi(saved);
         } catch (_) {
           await close();
           final discovered = await saved.rediscover();
           if (discovered == null) rethrow;
-          await _useWifi(discovered);
+          await useWifi(discovered);
         }
         return await info();
       } catch (_) {
@@ -132,9 +174,10 @@ final class TramaRadio {
       }
     }
     await _permission();
+    final connectionTimeout = Duration(seconds: bonded ? 12 : 20);
     final connected = Completer<void>();
     _connection = _ble
-        .connectToDevice(id: id, connectionTimeout: const Duration(seconds: 20))
+        .connectToDevice(id: id, connectionTimeout: connectionTimeout)
         .listen(
           (update) {
             if (update.connectionState == DeviceConnectionState.connected) {
@@ -164,27 +207,43 @@ final class TramaRadio {
           },
         );
     try {
-      await connected.future.timeout(const Duration(seconds: 25));
-      final deadline = DateTime.now().add(const Duration(seconds: 65));
-      while (true) {
-        try {
-          final current = await info();
-          if (current.supportsEvents) await _listen(id);
-          return current;
-        } catch (_) {
-          if (_device != id || DateTime.now().isAfter(deadline)) rethrow;
-          await Future<void>.delayed(const Duration(milliseconds: 650));
-        }
-      }
+      await connected.future.timeout(
+        connectionTimeout + const Duration(seconds: 3),
+      );
+      final current = await _bluetoothInfo(Duration(seconds: bonded ? 7 : 65));
+      if (current.supportsEvents) await _listen(id);
+      return current;
+    } on TimeoutException {
+      await close();
+      throw const RadioException(
+        'O rádio demorou a responder por Bluetooth. Confira se ele está ligado e próximo.',
+      );
     } catch (_) {
       await close();
       rethrow;
     }
   }
 
+  Future<RadioInfo> _bluetoothInfo(Duration timeout) async {
+    final elapsed = Stopwatch()..start();
+    const retryDelay = Duration(milliseconds: 650);
+    while (true) {
+      try {
+        return await info().timeout(timeout - elapsed.elapsed);
+      } on TimeoutException {
+        rethrow;
+      } catch (_) {
+        if (_device == null || elapsed.elapsed + retryDelay >= timeout) rethrow;
+        await Future<void>.delayed(retryDelay);
+      }
+    }
+  }
+
   Future<void> _listen(String id) async {
     try {
-      final mtu = await _ble.requestMtu(deviceId: id, mtu: 185);
+      final mtu = await _ble
+          .requestMtu(deviceId: id, mtu: 185)
+          .timeout(const Duration(seconds: 2));
       _payload = blePayload(mtu, upgraded: true);
     } catch (_) {
       _payload = 20;
@@ -224,7 +283,7 @@ final class TramaRadio {
     }
   }
 
-  Future<String?> preferWifi() async {
+  Future<LocalPairing?> readWifiPairing() async {
     if (usingWifi || _device == null) return null;
     final record = BytesBuilder();
     while (record.length < 68) {
@@ -232,12 +291,10 @@ final class TramaRadio {
       if (chunk == null || chunk.isEmpty || chunk.length > 18) return null;
       record.add(chunk);
     }
-    final pairing = LocalPairing(record.takeBytes());
-    await _useWifi(pairing);
-    return encode64(pairing.data);
+    return LocalPairing(record.takeBytes());
   }
 
-  Future<void> _useWifi(LocalPairing pairing) async {
+  Future<void> useWifi(LocalPairing pairing) async {
     final local = await LocalRadio.connect(pairing);
     _local = local;
     _pairing = encode64(pairing.data);
@@ -289,7 +346,7 @@ final class TramaRadio {
     final response = local == null
         ? await _viaBluetooth(value)
         : await local.command(value);
-    return _decode(sequence, response);
+    return _decode(sequence, response, loraPower: op == _loRaPowerCommand);
   }
 
   Future<List<int>> _viaBluetooth(List<int> value) async {
@@ -297,6 +354,7 @@ final class TramaRadio {
     if (id == null) {
       throw const RadioException('Conecte o rádio por Bluetooth.');
     }
+    final connection = _connection;
     QualifiedCharacteristic characteristic(Uuid uuid) =>
         QualifiedCharacteristic(
           serviceId: service,
@@ -307,10 +365,17 @@ final class TramaRadio {
       characteristic(_write),
       value: value,
     );
+    if (_device != id || _connection != connection) {
+      throw const RadioException('O Bluetooth foi desconectado.');
+    }
     return _ble.readCharacteristic(characteristic(_read));
   }
 
-  Uint8List? _decode(int sequence, List<int> response) {
+  Uint8List? _decode(
+    int sequence,
+    List<int> response, {
+    required bool loraPower,
+  }) {
     if (response.length < 2 || response[0] != sequence) {
       throw const RadioException(
         'A resposta do rádio ficou fora de sequência.',
@@ -319,6 +384,18 @@ final class TramaRadio {
     return switch (response[1]) {
       0 => bytes(response.skip(2)),
       3 => null,
+      1 when loraPower => throw const RadioException(
+        'Atualize o firmware do rádio para ajustar a potência LoRa.',
+      ),
+      2 when loraPower => throw const RadioException(
+        'Não foi possível aplicar ou consultar a potência LoRa. Confira o rádio.',
+      ),
+      4 when loraPower => throw const RadioException(
+        'O rádio não conseguiu salvar o ajuste de potência LoRa.',
+      ),
+      5 when loraPower => throw const RadioException(
+        'Este nível de potência não está disponível no rádio.',
+      ),
       1 => throw const RadioException('Comando incompatível com o firmware.'),
       2 => throw const RadioException(
         'Configure a rede e confira o armazenamento do rádio.',
@@ -350,6 +427,22 @@ final class TramaRadio {
 
   Future<void> clearNetwork() async {
     await _command(12);
+  }
+
+  Future<void> restart() async {
+    if ((await _command(15))?.isEmpty != true) {
+      throw const RadioException('O rádio não confirmou a reinicialização.');
+    }
+  }
+
+  Future<LoRaPowerInfo> loraPower([LoRaPowerLevel? level]) async {
+    final result = LoRaPowerInfo.fromBytes(
+      await _command(_loRaPowerCommand, [if (level != null) level.index]),
+    );
+    if (level != null && level != result.active) {
+      throw const RadioException('O rádio não confirmou a potência LoRa.');
+    }
+    return result;
   }
 
   Future<WifiInfo> wifiInfo() async {
